@@ -1612,23 +1612,17 @@ public final class EQProcessor: @unchecked Sendable {
 `;
 
   const toneTapApp = `import AppKit
+import Combine
 import SwiftUI
 
 @main
 struct ToneTapApp: App {
-    @StateObject private var engine = AudioTapEngine()
+    @NSApplicationDelegateAdaptor(ToneTapAppDelegate.self) private var appDelegate
 
     var body: some Scene {
-        MenuBarExtra {
-            ToneTapPopoverRoot(engine: engine)
-        } label: {
-            HStack(spacing: 4) {
-                Image(systemName: engine.masterMuted ? "speaker.slash.fill" : "slider.horizontal.3")
-                Text(engine.masterMuted ? "Muted" : "\\(Int((engine.masterVolume * 100).rounded()))%")
-                    .font(.system(size: 11, weight: .medium, design: .monospaced))
-            }
+        Settings {
+            EmptyView()
         }
-        .menuBarExtraStyle(.window)
     }
 }
 
@@ -1637,7 +1631,7 @@ struct ToneTapApp: App {
 private struct ToneTapPalette {
     let isDark: Bool
 
-    var glassFill: Color { isDark ? Color(red: 0.085, green: 0.095, blue: 0.125).opacity(0.92) : Color.white.opacity(0.93) }
+    var glassFill: Color { isDark ? Color(red: 0.085, green: 0.095, blue: 0.125).opacity(0.92) : Color.white.opacity(0.94) }
     var border: Color { isDark ? Color.white.opacity(0.14) : Color.black.opacity(0.13) }
     var subtleBorder: Color { isDark ? Color.white.opacity(0.08) : Color.black.opacity(0.08) }
     var divider: Color { isDark ? Color.white.opacity(0.08) : Color.black.opacity(0.07) }
@@ -1663,28 +1657,20 @@ private enum SideDrawerMode: Equatable {
     case system
 }
 
-// MARK: - Root Popover Shell (Compact 336px + Attached Left Side Panel)
+// MARK: - Shared Floating Panel State
 
-struct ToneTapPopoverRoot: View {
-    @ObservedObject var engine: AudioTapEngine
-    @Environment(\\.colorScheme) private var systemScheme
-    @AppStorage("tonetap.themeOverride") private var themeOverride: String = "dark"
-
-    @State private var drawer: SideDrawerMode = .none
-    @State private var showSystemDetails: Bool = false
-    @State private var showAllApps: Bool = false
-    @State private var newPresetName: String = ""
-    @State private var presetError: String?
-
-    private var isDark: Bool {
-        if themeOverride == "dark" { return true }
-        if themeOverride == "light" { return false }
-        return systemScheme == .dark
+@MainActor
+private final class PopoverState: ObservableObject {
+    @Published var drawer: SideDrawerMode = .none
+    @Published var showSystemDetails: Bool = false
+    @Published var showAllApps: Bool = false
+    @Published var themeOverride: String = UserDefaults.standard.string(forKey: "tonetap.themeOverride") ?? "dark" {
+        didSet {
+            UserDefaults.standard.set(themeOverride, forKey: "tonetap.themeOverride")
+        }
     }
 
-    private var p: ToneTapPalette { ToneTapPalette(isDark: isDark) }
-
-    private var sidePanelWidth: CGFloat {
+    var sidePanelWidth: CGFloat {
         switch drawer {
         case .app: return 480
         case .interfaces: return 420
@@ -1692,21 +1678,339 @@ struct ToneTapPopoverRoot: View {
         case .none: return 0
         }
     }
+}
+
+private final class ToneTapPanel: NSPanel {
+    override var canBecomeKey: Bool { true }
+    override var canBecomeMain: Bool { false }
+}
+
+// MARK: - AppDelegate (Two Independent Borderless Transparent Panels — Zero Backdrop, Zero Jump)
+
+@MainActor
+final class ToneTapAppDelegate: NSObject, NSApplicationDelegate {
+    private let engine = AudioTapEngine()
+    private let popoverState = PopoverState()
+
+    private var statusItem: NSStatusItem?
+    private var mainPanel: ToneTapPanel?
+    private var sidePanel: ToneTapPanel?
+    private var mainHost: NSHostingView<ToneTapMainWindowView>?
+    private var sideHost: NSHostingView<ToneTapSideWindowView>?
+
+    private var mainAnchorTop: CGFloat = 0
+    private var mainAnchorRight: CGFloat = 0
+    private let mainCardWidth: CGFloat = 336
+    private let cardGap: CGFloat = 10
+    private let shadowPad: CGFloat = 18
+
+    private var isOpen: Bool = false
+    private var globalClickMonitor: Any?
+    private var localKeyMonitor: Any?
+    private var cancellables: Set<AnyCancellable> = []
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        if let button = item.button {
+            button.imagePosition = .imageLeading
+            button.target = self
+            button.action = #selector(togglePopover(_:))
+            button.sendAction(on: [.leftMouseUp, .rightMouseUp])
+        }
+        statusItem = item
+
+        let main = makeFloatingPanel()
+        let mainHosting = NSHostingView(rootView: ToneTapMainWindowView(engine: engine, state: popoverState))
+        mainHosting.wantsLayer = true
+        mainHosting.layer?.backgroundColor = NSColor.clear.cgColor
+        main.contentView = mainHosting
+        mainPanel = main
+        mainHost = mainHosting
+
+        let side = makeFloatingPanel()
+        let sideHosting = NSHostingView(rootView: ToneTapSideWindowView(engine: engine, state: popoverState))
+        sideHosting.wantsLayer = true
+        sideHosting.layer?.backgroundColor = NSColor.clear.cgColor
+        side.contentView = sideHosting
+        sidePanel = side
+        sideHost = sideHosting
+
+        applyAppearance(popoverState.themeOverride)
+        updateStatusItem()
+        bindState()
+
+        localKeyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            guard event.keyCode == 53 else { return event }
+            let handled = MainActor.assumeIsolated { () -> Bool in
+                guard let self, self.isOpen else { return false }
+                if self.popoverState.drawer != .none {
+                    self.popoverState.drawer = .none
+                } else {
+                    self.closePanels()
+                }
+                return true
+            }
+            return handled ? nil : event
+        }
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        removeGlobalClickMonitor()
+        if let localKeyMonitor {
+            NSEvent.removeMonitor(localKeyMonitor)
+            self.localKeyMonitor = nil
+        }
+        engine.shutdownAllTaps()
+    }
+
+    private func makeFloatingPanel() -> ToneTapPanel {
+        let panel = ToneTapPanel(
+            contentRect: NSRect(x: 0, y: 0, width: 372, height: 420),
+            styleMask: [.borderless, .nonactivatingPanel],
+            backing: .buffered,
+            defer: true
+        )
+        panel.level = .statusBar
+        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient]
+        panel.isOpaque = false
+        panel.backgroundColor = .clear
+        panel.hasShadow = false
+        panel.animationBehavior = .none
+        panel.isMovable = false
+        panel.hidesOnDeactivate = false
+        return panel
+    }
+
+    private func bindState() {
+        engine.$masterVolume
+            .combineLatest(engine.$masterMuted)
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _, _ in
+                self?.updateStatusItem()
+            }
+            .store(in: &cancellables)
+
+        popoverState.$themeOverride
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] mode in
+                self?.applyAppearance(mode)
+            }
+            .store(in: &cancellables)
+
+        popoverState.$drawer
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                DispatchQueue.main.async {
+                    self?.syncSidePanelVisibilityAndFrame()
+                }
+            }
+            .store(in: &cancellables)
+
+        popoverState.$showSystemDetails
+            .merge(with: popoverState.$showAllApps)
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                DispatchQueue.main.async {
+                    self?.updateMainPanelFrame()
+                    self?.syncSidePanelVisibilityAndFrame()
+                }
+            }
+            .store(in: &cancellables)
+
+        engine.$runningApps
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                DispatchQueue.main.async {
+                    self?.updateMainPanelFrame()
+                }
+            }
+            .store(in: &cancellables)
+
+        engine.$lastError
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                DispatchQueue.main.async {
+                    self?.updateMainPanelFrame()
+                }
+            }
+            .store(in: &cancellables)
+
+        engine.$showOnlyPlayingApps
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                DispatchQueue.main.async {
+                    self?.updateMainPanelFrame()
+                }
+            }
+            .store(in: &cancellables)
+
+        engine.$outputDevices
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                DispatchQueue.main.async {
+                    self?.syncSidePanelVisibilityAndFrame()
+                }
+            }
+            .store(in: &cancellables)
+    }
+
+    private func updateStatusItem() {
+        guard let button = statusItem?.button else { return }
+        let symbolName = engine.masterMuted ? "speaker.slash.fill" : "slider.horizontal.3"
+        let config = NSImage.SymbolConfiguration(pointSize: 12, weight: .medium)
+        button.image = NSImage(systemSymbolName: symbolName, accessibilityDescription: "ToneTap")?
+            .withSymbolConfiguration(config)
+        let title = engine.masterMuted ? " Muted" : " \\(Int((engine.masterVolume * 100).rounded()))%"
+        button.attributedTitle = NSAttributedString(
+            string: title,
+            attributes: [.font: NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .medium)]
+        )
+    }
+
+    private func applyAppearance(_ mode: String) {
+        let appearance: NSAppearance?
+        if mode == "dark" {
+            appearance = NSAppearance(named: .darkAqua)
+        } else if mode == "light" {
+            appearance = NSAppearance(named: .aqua)
+        } else {
+            appearance = nil
+        }
+        mainPanel?.appearance = appearance
+        sidePanel?.appearance = appearance
+    }
+
+    @objc private func togglePopover(_ sender: Any?) {
+        if isOpen {
+            closePanels()
+        } else {
+            openPanels()
+        }
+    }
+
+    private func openPanels() {
+        guard let mainPanel, let button = statusItem?.button, let buttonWindow = button.window else { return }
+
+        let buttonRectInWindow = button.convert(button.bounds, to: nil)
+        let buttonScreenRect = buttonWindow.convertToScreen(buttonRectInWindow)
+        let screen = buttonWindow.screen ?? NSScreen.main ?? NSScreen.screens.first
+        let visibleFrame = screen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+
+        // Anchor the main 336px card's top-right edge cleanly beneath the menu bar icon.
+        // Because the side panel is a separate NSPanel, this anchor NEVER shifts when apps or tabs open.
+        mainAnchorTop = min(buttonScreenRect.minY - 6, visibleFrame.maxY - 6)
+        var rightEdge = min(buttonScreenRect.maxX, visibleFrame.maxX - 8)
+        rightEdge = max(rightEdge, visibleFrame.minX + mainCardWidth + 8)
+        mainAnchorRight = rightEdge
+
+        isOpen = true
+        applyAppearance(popoverState.themeOverride)
+        updateMainPanelFrame()
+        mainPanel.makeKeyAndOrderFront(nil)
+        NSApp.activate()
+        syncSidePanelVisibilityAndFrame()
+        installGlobalClickMonitor()
+    }
+
+    private func closePanels() {
+        isOpen = false
+        removeGlobalClickMonitor()
+        sidePanel?.orderOut(nil)
+        mainPanel?.orderOut(nil)
+        popoverState.drawer = .none
+    }
+
+    private func updateMainPanelFrame() {
+        guard isOpen, let mainPanel, let mainHost else { return }
+        mainHost.layoutSubtreeIfNeeded()
+        let fitting = mainHost.fittingSize
+        let panelW = mainCardWidth + shadowPad * 2
+        let panelH = max(200, ceil(fitting.height))
+        let screenMinY = (mainPanel.screen ?? NSScreen.main ?? NSScreen.screens.first)?.visibleFrame.minY ?? 0
+
+        let originX = mainAnchorRight + shadowPad - panelW
+        let originY = max(screenMinY + 4, (mainAnchorTop + shadowPad) - panelH)
+        let nextFrame = NSRect(x: originX, y: originY, width: panelW, height: panelH)
+        if mainPanel.frame != nextFrame {
+            mainPanel.setFrame(nextFrame, display: true, animate: false)
+        }
+    }
+
+    private func syncSidePanelVisibilityAndFrame() {
+        guard isOpen, let sidePanel, let sideHost, let mainPanel else {
+            self.sidePanel?.orderOut(nil)
+            return
+        }
+        guard popoverState.drawer != .none else {
+            sidePanel.orderOut(nil)
+            return
+        }
+
+        sideHost.layoutSubtreeIfNeeded()
+        let fitting = sideHost.fittingSize
+        let cardW = popoverState.sidePanelWidth
+        let panelW = cardW + shadowPad * 2
+        let panelH = max(140, ceil(fitting.height))
+
+        let screenVisible = (mainPanel.screen ?? NSScreen.main ?? NSScreen.screens.first)?.visibleFrame
+            ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+        let mainCardVisibleLeft = mainPanel.frame.minX + shadowPad
+        let mainCardVisibleRight = mainPanel.frame.maxX - shadowPad
+
+        // Prefer opening immediately to the LEFT of the stationary main panel.
+        // Only flip to the right if the status icon is near the far-left edge of the screen.
+        var sideVisibleRight = mainCardVisibleLeft - cardGap
+        if sideVisibleRight - cardW < screenVisible.minX + 8 {
+            let sideVisibleLeft = mainCardVisibleRight + cardGap
+            sideVisibleRight = min(sideVisibleLeft + cardW, screenVisible.maxX - 8)
+        }
+
+        let originX = sideVisibleRight + shadowPad - panelW
+        let originY = max(screenVisible.minY + 4, (mainAnchorTop + shadowPad) - panelH)
+        sidePanel.setFrame(NSRect(x: originX, y: originY, width: panelW, height: panelH), display: true, animate: false)
+        if !sidePanel.isVisible {
+            sidePanel.orderFront(nil)
+        }
+    }
+
+    private func installGlobalClickMonitor() {
+        removeGlobalClickMonitor()
+        globalClickMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.closePanels()
+            }
+        }
+    }
+
+    private func removeGlobalClickMonitor() {
+        if let globalClickMonitor {
+            NSEvent.removeMonitor(globalClickMonitor)
+            self.globalClickMonitor = nil
+        }
+    }
+}
+
+// MARK: - Main Compact Card View (336px)
+
+private struct ToneTapMainWindowView: View {
+    @ObservedObject var engine: AudioTapEngine
+    @ObservedObject var state: PopoverState
+    @Environment(\\.colorScheme) private var systemScheme
+
+    private var isDark: Bool {
+        if state.themeOverride == "dark" { return true }
+        if state.themeOverride == "light" { return false }
+        return systemScheme == .dark
+    }
+
+    private var p: ToneTapPalette { ToneTapPalette(isDark: isDark) }
 
     var body: some View {
-        HStack(alignment: .top, spacing: 10) {
-            if drawer != .none {
-                attachedSidePanel
-                    .frame(width: sidePanelWidth)
-            }
-
-            mainCompactPopover
-                .frame(width: 336)
-        }
-        .padding(8)
-        .fixedSize(horizontal: true, vertical: true)
-        .background(WindowTransparencyBridge(appearanceMode: themeOverride))
-        .preferredColorScheme(themeOverride == "dark" ? .dark : (themeOverride == "light" ? .light : nil))
+        mainCompactPopover
+            .frame(width: 336)
+            .padding(18)
+            .fixedSize(horizontal: true, vertical: true)
+            .preferredColorScheme(state.themeOverride == "dark" ? .dark : (state.themeOverride == "light" ? .light : nil))
     }
 
     // MARK: Main Compact Popover (336px)
@@ -1744,7 +2048,7 @@ struct ToneTapPopoverRoot: View {
                 .help("Refresh running apps and audio devices")
 
                 Button(action: {
-                    themeOverride = isDark ? "light" : "dark"
+                    state.themeOverride = isDark ? "light" : "dark"
                 }) {
                     Image(systemName: isDark ? "sun.max" : "moon")
                         .font(.system(size: 11.5, weight: .medium))
@@ -1791,14 +2095,12 @@ struct ToneTapPopoverRoot: View {
                             .foregroundStyle(p.textSecondary)
                         Spacer()
                         Button(action: {
-                            withAnimation(.easeInOut(duration: 0.14)) {
-                                showSystemDetails.toggle()
-                            }
+                            state.showSystemDetails.toggle()
                         }) {
                             HStack(spacing: 2) {
-                                Text(showSystemDetails ? "Less" : "Input & FX")
+                                Text(state.showSystemDetails ? "Less" : "Input & FX")
                                     .font(.system(size: 10.5, weight: .medium))
-                                Image(systemName: showSystemDetails ? "chevron.down" : "chevron.right")
+                                Image(systemName: state.showSystemDetails ? "chevron.down" : "chevron.right")
                                     .font(.system(size: 9, weight: .semibold))
                             }
                             .foregroundStyle(p.textSecondary)
@@ -1835,9 +2137,11 @@ struct ToneTapPopoverRoot: View {
                                     .font(.system(size: 9, weight: .semibold))
                                     .foregroundStyle(p.textSecondary)
                             }
+                            .frame(maxWidth: .infinity, alignment: .leading)
                             .contentShape(Rectangle())
                         }
-                        .menuStyle(.borderlessButton)
+                        .menuStyle(.button)
+                        .buttonStyle(.plain)
                         .menuIndicator(.hidden)
 
                         Text(engine.masterMuted ? "Muted" : "\\(Int((engine.masterVolume * 100).rounded()))%")
@@ -1911,7 +2215,7 @@ struct ToneTapPopoverRoot: View {
                     .padding(.top, 2)
 
                     // Progressive Disclosure: Input & FX
-                    if showSystemDetails, let inDev = engine.defaultInputDevice {
+                    if state.showSystemDetails, let inDev = engine.defaultInputDevice {
                         Rectangle().fill(p.divider).frame(height: 1).padding(.vertical, 2)
                         VStack(alignment: .leading, spacing: 5) {
                             HStack(spacing: 6) {
@@ -1940,8 +2244,11 @@ struct ToneTapPopoverRoot: View {
                                             .font(.system(size: 8.5, weight: .semibold))
                                             .foregroundStyle(p.textSecondary)
                                     }
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .contentShape(Rectangle())
                                 }
-                                .menuStyle(.borderlessButton)
+                                .menuStyle(.button)
+                                .buttonStyle(.plain)
                                 .menuIndicator(.hidden)
                                 Text(engine.inputMuted ? "Muted" : "\\(Int((engine.inputVolume * 100).rounded()))%")
                                     .font(.system(size: 10.5, design: .monospaced))
@@ -1992,7 +2299,7 @@ struct ToneTapPopoverRoot: View {
                 .padding(.top, 10)
 
                 let allApps = engine.displayedApps
-                let visibleApps = showAllApps ? allApps : Array(allApps.prefix(4))
+                let visibleApps = state.showAllApps ? allApps : Array(allApps.prefix(4))
                 let hiddenCount = max(0, allApps.count - 4)
 
                 if allApps.isEmpty {
@@ -2001,7 +2308,7 @@ struct ToneTapPopoverRoot: View {
                         .foregroundStyle(p.textSecondary)
                         .frame(maxWidth: .infinity, alignment: .center)
                         .padding(.vertical, 22)
-                } else {
+                } else if state.showAllApps && visibleApps.count > 4 {
                     ScrollView {
                         VStack(spacing: 4) {
                             ForEach(visibleApps) { app in
@@ -2010,14 +2317,21 @@ struct ToneTapPopoverRoot: View {
                         }
                         .padding(.horizontal, 8)
                     }
-                    .frame(maxHeight: showAllApps ? 400 : 340)
+                    .frame(height: 410)
+                } else {
+                    VStack(spacing: 4) {
+                        ForEach(visibleApps) { app in
+                            compactAppRow(app)
+                        }
+                    }
+                    .padding(.horizontal, 8)
                 }
 
                 if hiddenCount > 0 {
                     Button(action: {
-                        withAnimation(.easeInOut(duration: 0.14)) { showAllApps.toggle() }
+                        state.showAllApps.toggle()
                     }) {
-                        Text(showAllApps ? "Show fewer apps" : "Show \\(hiddenCount) more \\(hiddenCount == 1 ? "app" : "apps")")
+                        Text(state.showAllApps ? "Show fewer apps" : "Show \\(hiddenCount) more \\(hiddenCount == 1 ? "app" : "apps")")
                             .font(.system(size: 11, weight: .medium))
                             .foregroundStyle(p.textSecondary)
                             .frame(maxWidth: .infinity)
@@ -2035,24 +2349,24 @@ struct ToneTapPopoverRoot: View {
                 footerButton(
                     icon: "cable.connector",
                     title: "Interfaces",
-                    active: drawer == .interfaces
+                    active: state.drawer == .interfaces
                 ) {
-                    drawer = drawer == .interfaces ? .none : .interfaces
+                    state.drawer = state.drawer == .interfaces ? .none : .interfaces
                 }
 
                 footerButton(
                     icon: "slider.horizontal.below.rectangle",
                     title: "System",
-                    active: drawer == .system
+                    active: state.drawer == .system
                 ) {
-                    drawer = drawer == .system ? .none : .system
+                    state.drawer = state.drawer == .system ? .none : .system
                 }
             }
             .padding(8)
         }
         .background(
             ZStack {
-                VisualEffectGlass(material: .popover, blendingMode: .withinWindow)
+                VisualEffectGlass(material: .popover, blendingMode: .behindWindow, cornerRadius: 16)
                 p.glassFill
             }
         )
@@ -2061,7 +2375,7 @@ struct ToneTapPopoverRoot: View {
             RoundedRectangle(cornerRadius: 16, style: .continuous)
                 .strokeBorder(p.border, lineWidth: 1)
         )
-        .shadow(color: Color.black.opacity(isDark ? 0.55 : 0.22), radius: 24, x: 0, y: 12)
+        .shadow(color: Color.black.opacity(isDark ? 0.50 : 0.18), radius: 14, x: 0, y: 6)
     }
 
     private func footerButton(icon: String, title: String, active: Bool, action: @escaping () -> Void) -> some View {
@@ -2085,7 +2399,7 @@ struct ToneTapPopoverRoot: View {
     private func compactAppRow(_ app: RunningAudioApp) -> some View {
         let s = engine.settings(for: app.bundleID)
         let isSelected: Bool = {
-            if case .app(let id) = drawer { return id == app.bundleID }
+            if case .app(let id) = state.drawer { return id == app.bundleID }
             return false
         }()
         let maxGain: Double = s.overdriveEnabled ? 4.0 : 2.0
@@ -2093,12 +2407,11 @@ struct ToneTapPopoverRoot: View {
         let isOverdrive = s.volume > 1.01 && !s.muted
 
         VStack(alignment: .leading, spacing: 5) {
-            HStack(spacing: 8) {
+            HStack(spacing: 6) {
                 Button(action: {
-                    drawer = isSelected ? .none : .app(app.bundleID)
-                    presetError = nil
+                    state.drawer = isSelected ? .none : .app(app.bundleID)
                 }) {
-                    HStack(spacing: 9) {
+                    HStack(spacing: 8) {
                         if let icon = app.icon {
                             Image(nsImage: icon)
                                 .resizable()
@@ -2118,6 +2431,7 @@ struct ToneTapPopoverRoot: View {
                                     .font(.system(size: 12.5, weight: .medium))
                                     .foregroundStyle(isSelected ? p.accent : p.textPrimary)
                                     .lineLimit(1)
+                                    .layoutPriority(1)
                                 if isSelected {
                                     Image(systemName: "chevron.right")
                                         .font(.system(size: 9, weight: .bold))
@@ -2126,17 +2440,18 @@ struct ToneTapPopoverRoot: View {
                             }
                             SegmentedLevelMeter(level: Double(level), muted: s.muted, palette: p)
                         }
+                        Spacer(minLength: 0)
                     }
+                    .frame(maxWidth: .infinity, alignment: .leading)
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-
-                Spacer(minLength: 4)
 
                 Text(s.muted ? "Muted" : "\\(Int((s.volume * 100).rounded()))%")
                     .font(.system(size: 11, weight: isOverdrive ? .semibold : .regular, design: .monospaced))
                     .foregroundStyle(isOverdrive ? p.amber : p.textSecondary)
                     .monospacedDigit()
+                    .fixedSize()
 
                 Button(action: { engine.toggleMute(for: app) }) {
                     Image(systemName: s.muted ? "speaker.slash.fill" : "speaker.wave.2.fill")
@@ -2175,12 +2490,42 @@ struct ToneTapPopoverRoot: View {
         )
     }
 
-    // MARK: Attached Left Side Panel
+    private func formatSampleRate(_ rate: Double) -> String {
+        if rate >= 1000 {
+            let khz = rate / 1000.0
+            return khz.truncatingRemainder(dividingBy: 1) == 0 ? "\\(Int(khz)) kHz" : String(format: "%.1f kHz", khz)
+        }
+        return "\\(Int(rate)) Hz"
+    }
 
-    @ViewBuilder
-    private var attachedSidePanel: some View {
+    private func balanceLabel(_ value: Float) -> String {
+        if abs(value) < 0.02 { return "Center" }
+        let pct = Int((abs(value) * 100).rounded())
+        return value < 0 ? "L \\(pct)%" : "R \\(pct)%"
+    }
+}
+
+// MARK: - Independent Side Panel Window View
+
+private struct ToneTapSideWindowView: View {
+    @ObservedObject var engine: AudioTapEngine
+    @ObservedObject var state: PopoverState
+    @Environment(\\.colorScheme) private var systemScheme
+
+    @State private var newPresetName: String = ""
+    @State private var presetError: String?
+
+    private var isDark: Bool {
+        if state.themeOverride == "dark" { return true }
+        if state.themeOverride == "light" { return false }
+        return systemScheme == .dark
+    }
+
+    private var p: ToneTapPalette { ToneTapPalette(isDark: isDark) }
+
+    var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            switch drawer {
+            switch state.drawer {
             case .app(let bundleID):
                 if let app = engine.runningApps.first(where: { $0.bundleID == bundleID }) {
                     perAppPanel(app)
@@ -2193,9 +2538,10 @@ struct ToneTapPopoverRoot: View {
                 EmptyView()
             }
         }
+        .frame(width: max(340, state.sidePanelWidth))
         .background(
             ZStack {
-                VisualEffectGlass(material: .popover, blendingMode: .withinWindow)
+                VisualEffectGlass(material: .popover, blendingMode: .behindWindow, cornerRadius: 16)
                 p.glassFill
             }
         )
@@ -2204,7 +2550,13 @@ struct ToneTapPopoverRoot: View {
             RoundedRectangle(cornerRadius: 16, style: .continuous)
                 .strokeBorder(p.border, lineWidth: 1)
         )
-        .shadow(color: Color.black.opacity(isDark ? 0.55 : 0.22), radius: 24, x: 0, y: 12)
+        .shadow(color: Color.black.opacity(isDark ? 0.50 : 0.18), radius: 14, x: 0, y: 6)
+        .padding(18)
+        .fixedSize(horizontal: true, vertical: true)
+        .preferredColorScheme(state.themeOverride == "dark" ? .dark : (state.themeOverride == "light" ? .light : nil))
+        .onChange(of: state.drawer) { _, _ in
+            presetError = nil
+        }
     }
 
     // MARK: Unified Per-App Routing & 10-Band EQ Panel
@@ -2232,7 +2584,7 @@ struct ToneTapPopoverRoot: View {
                     .foregroundStyle(p.textSecondary)
             }
             Spacer()
-            Button(action: { drawer = .none }) {
+            Button(action: { state.drawer = .none }) {
                 Image(systemName: "xmark")
                     .font(.system(size: 11, weight: .semibold))
                     .foregroundStyle(p.textSecondary)
@@ -2314,7 +2666,8 @@ struct ToneTapPopoverRoot: View {
                 .background(p.controlBg, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
                 .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(p.border, lineWidth: 1))
             }
-            .menuStyle(.borderlessButton)
+            .menuStyle(.button)
+            .buttonStyle(.plain)
             .menuIndicator(.hidden)
 
             // Quick Per-App Toggles
@@ -2515,7 +2868,8 @@ struct ToneTapPopoverRoot: View {
                         .background(p.controlBg, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
                         .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(p.border, lineWidth: 1))
                     }
-                    .menuStyle(.borderlessButton)
+                    .menuStyle(.button)
+                    .buttonStyle(.plain)
                     .menuIndicator(.hidden)
 
                     if engine.customPresets.contains(where: { $0.id == s.eqPresetID }) {
@@ -2630,7 +2984,7 @@ struct ToneTapPopoverRoot: View {
                     .font(.system(size: 13.5, weight: .semibold, design: .rounded))
                     .foregroundStyle(p.textPrimary)
                 Spacer()
-                Button(action: { drawer = .none }) {
+                Button(action: { state.drawer = .none }) {
                     Image(systemName: "xmark")
                         .font(.system(size: 11, weight: .semibold))
                         .foregroundStyle(p.textSecondary)
@@ -2722,7 +3076,7 @@ struct ToneTapPopoverRoot: View {
                     .font(.system(size: 13.5, weight: .semibold, design: .rounded))
                     .foregroundStyle(p.textPrimary)
                 Spacer()
-                Button(action: { drawer = .none }) {
+                Button(action: { state.drawer = .none }) {
                     Image(systemName: "xmark")
                         .font(.system(size: 11, weight: .semibold))
                         .foregroundStyle(p.textSecondary)
@@ -2762,7 +3116,7 @@ struct ToneTapPopoverRoot: View {
                         .foregroundStyle(p.textSecondary)
                         .lineLimit(1)
                     Spacer(minLength: 8)
-                    ThemeSegmentedControl(selection: $themeOverride, palette: p)
+                    ThemeSegmentedControl(selection: $state.themeOverride, palette: p)
                 }
 
                 Rectangle().fill(p.divider).frame(height: 1)
@@ -2886,54 +3240,29 @@ private struct ThemeSegmentedControl: View {
     }
 }
 
-private struct WindowTransparencyBridge: NSViewRepresentable {
-    let appearanceMode: String
-
-    private func configure(_ view: NSView) {
-        guard let window = view.window else { return }
-        window.isOpaque = false
-        window.backgroundColor = .clear
-        window.hasShadow = true
-        window.animationBehavior = .none
-        if appearanceMode == "dark" {
-            window.appearance = NSAppearance(named: .darkAqua)
-        } else if appearanceMode == "light" {
-            window.appearance = NSAppearance(named: .aqua)
-        } else {
-            window.appearance = nil
-        }
-    }
-
-    func makeNSView(context: Context) -> NSView {
-        let view = NSView()
-        DispatchQueue.main.async {
-            configure(view)
-        }
-        return view
-    }
-
-    func updateNSView(_ nsView: NSView, context: Context) {
-        DispatchQueue.main.async {
-            configure(nsView)
-        }
-    }
-}
-
 private struct VisualEffectGlass: NSViewRepresentable {
     let material: NSVisualEffectView.Material
     let blendingMode: NSVisualEffectView.BlendingMode
+    var cornerRadius: CGFloat = 16
 
     func makeNSView(context: Context) -> NSVisualEffectView {
         let view = NSVisualEffectView()
         view.material = material
         view.blendingMode = blendingMode
         view.state = .active
+        view.wantsLayer = true
+        view.layer?.cornerRadius = cornerRadius
+        view.layer?.cornerCurve = .continuous
+        view.layer?.masksToBounds = true
         return view
     }
 
     func updateNSView(_ nsView: NSVisualEffectView, context: Context) {
         nsView.material = material
         nsView.blendingMode = blendingMode
+        nsView.layer?.cornerRadius = cornerRadius
+        nsView.layer?.cornerCurve = .continuous
+        nsView.layer?.masksToBounds = true
     }
 }
 

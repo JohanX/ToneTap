@@ -180,14 +180,17 @@ test('generateSwiftPackageFiles targets macOS 26.0+ with live app/device discove
   assert.ok(eq.content.includes('consumePeakLevel'));
 
   const appFile = files.find((f) => f.filename === 'ToneTapApp.swift')!;
-  assert.ok(appFile.content.includes('MenuBarExtra'));
+  assert.ok(appFile.content.includes('ToneTapAppDelegate'));
+  assert.ok(appFile.content.includes('NSStatusBar.system.statusItem'));
+  assert.ok(appFile.content.includes('NSPanel'));
+  assert.ok(appFile.content.includes('blendingMode: .behindWindow'));
+  assert.ok(!appFile.content.includes('MenuBarExtra'));
   assert.ok(appFile.content.includes('displayedApps'));
   assert.ok(appFile.content.includes('Global Balance'));
   assert.ok(appFile.content.includes('SegmentedLevelMeter'));
   assert.ok(appFile.content.includes('SlimFaderSlider'));
   assert.ok(appFile.content.includes('EqCurveCanvas'));
   assert.ok(appFile.content.includes('VerticalEqFader'));
-  assert.ok(appFile.content.includes('WindowTransparencyBridge'));
   assert.ok(appFile.content.includes('ThemeSegmentedControl'));
   assert.ok(appFile.content.includes('animationBehavior = .none'));
   assert.ok(!appFile.content.includes('com.spotify.client'));
