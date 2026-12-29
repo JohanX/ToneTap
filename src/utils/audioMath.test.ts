@@ -161,6 +161,15 @@ test('generateSwiftPackageFiles targets macOS 26.0+ with live app/device discove
   assert.ok(tap.content.includes('NSWorkspace.shared.runningApplications'));
   assert.ok(tap.content.includes('setMasterBalance'));
   assert.ok(tap.content.includes('nonisolated(unsafe) private var pollTask'));
+  // Regression: Swift key-path backslash must survive the TS template literal.
+  assert.ok(tap.content.includes('sorted.map(\\.bundleID)'));
+  assert.ok(!tap.content.includes('sorted.map(.bundleID)'));
+  // Regression: CoreAudio IO blocks must be created in a nonisolated context so
+  // Swift 6 does not insert a MainActor isolation check on the real-time IO thread.
+  assert.ok(tap.content.includes('private nonisolated static func makeRealtimeIOBlock'));
+  assert.ok(tap.content.includes('Self.makeRealtimeIOBlock(processor: processor)'));
+  assert.ok(!tap.content.includes('AudioDeviceCreateIOProcIDWithBlock(&procID, aggID, nil) {'));
+  assert.ok(!tap.content.includes('AudioDeviceCreateIOProcIDWithBlock(&ioProcID, aggregateID, nil) {'));
   assert.ok(!tap.content.includes('com.spotify.client'));
 
   const eq = files.find((f) => f.filename === 'EQProcessor.swift')!;
