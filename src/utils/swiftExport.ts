@@ -428,7 +428,7 @@ public final class AudioTapEngine: ObservableObject {
 
         runningApps = sorted
 
-        let liveBundleIDs = Set(sorted.map(\.bundleID))
+        let liveBundleIDs = Set(sorted.map(\\.bundleID))
         for bundleID in Array(activeTaps.keys) where !liveBundleIDs.contains(bundleID) {
             stopTap(for: bundleID)
         }
@@ -653,6 +653,15 @@ public final class AudioTapEngine: ObservableObject {
         }
     }
 
+    /// Builds the CoreAudio IO block in a nonisolated context so it never inherits
+    /// @MainActor isolation. The block runs on CoreAudio's real-time IO thread; an
+    /// actor-isolated closure triggers Swift 6's dynamic isolation check (SIGTRAP).
+    private nonisolated static func makeRealtimeIOBlock(processor: EQProcessor) -> AudioDeviceIOBlock {
+        return { _, inData, _, outData, _ in
+            processor.process(input: inData, output: outData)
+        }
+    }
+
     public func startGlobalSoftwareVolumeTap(targetDevice: OutputAudioDevice) throws {
         var excluded: [AudioObjectID] = []
         if let ownObj = translatePIDToProcessObject(getpid()) {
@@ -702,9 +711,8 @@ public final class AudioTapEngine: ObservableObject {
         }
 
         var procID: AudioDeviceIOProcID?
-        let procStatus = AudioDeviceCreateIOProcIDWithBlock(&procID, aggID, nil) { _, inData, _, outData, _ in
-            processor.process(input: inData, output: outData)
-        }
+        let globalIOBlock = Self.makeRealtimeIOBlock(processor: processor)
+        let procStatus = AudioDeviceCreateIOProcIDWithBlock(&procID, aggID, nil, globalIOBlock)
         guard procStatus == noErr, let validProcID = procID else {
             AudioHardwareDestroyAggregateDevice(aggID)
             AudioHardwareDestroyProcessTap(tapID)
@@ -954,9 +962,8 @@ public final class AudioTapEngine: ObservableObject {
         }
 
         var ioProcID: AudioDeviceIOProcID?
-        let procStatus = AudioDeviceCreateIOProcIDWithBlock(&ioProcID, aggregateID, nil) { _, inInputData, _, outOutputData, _ in
-            processor.process(input: inInputData, output: outOutputData)
-        }
+        let appIOBlock = Self.makeRealtimeIOBlock(processor: processor)
+        let procStatus = AudioDeviceCreateIOProcIDWithBlock(&ioProcID, aggregateID, nil, appIOBlock)
         guard procStatus == noErr, let validProcID = ioProcID else {
             AudioHardwareDestroyAggregateDevice(aggregateID)
             AudioHardwareDestroyProcessTap(tapID)
