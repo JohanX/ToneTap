@@ -1650,6 +1650,8 @@ private struct ToneTapPalette {
     var accentSoft: Color { accent.opacity(isDark ? 0.16 : 0.10) }
     var amber: Color { isDark ? Color(red: 0.96, green: 0.65, blue: 0.14) : Color(red: 0.85, green: 0.47, blue: 0.02) }
     var amberSoft: Color { amber.opacity(isDark ? 0.20 : 0.14) }
+    var danger: Color { isDark ? Color(red: 1.0, green: 0.46, blue: 0.44) : Color(red: 0.80, green: 0.12, blue: 0.12) }
+    var dangerSoft: Color { isDark ? Color(red: 1.0, green: 0.34, blue: 0.32).opacity(0.16) : Color.red.opacity(0.09) }
     var track: Color { isDark ? Color.white.opacity(0.14) : Color.black.opacity(0.12) }
     var thumb: Color { isDark ? Color(red: 0.95, green: 0.96, blue: 0.97) : Color.white }
 }
@@ -1682,12 +1684,20 @@ struct ToneTapPopoverRoot: View {
 
     private var p: ToneTapPalette { ToneTapPalette(isDark: isDark) }
 
+    private var sidePanelWidth: CGFloat {
+        switch drawer {
+        case .app: return 480
+        case .interfaces: return 420
+        case .system: return 340
+        case .none: return 0
+        }
+    }
+
     var body: some View {
         HStack(alignment: .top, spacing: 10) {
             if drawer != .none {
                 attachedSidePanel
-                    .frame(width: 480)
-                    .transition(.opacity.combined(with: .move(edge: .trailing)))
+                    .frame(width: sidePanelWidth)
             }
 
             mainCompactPopover
@@ -1695,9 +1705,8 @@ struct ToneTapPopoverRoot: View {
         }
         .padding(8)
         .fixedSize(horizontal: true, vertical: true)
-        .background(WindowTransparencyBridge())
+        .background(WindowTransparencyBridge(appearanceMode: themeOverride))
         .preferredColorScheme(themeOverride == "dark" ? .dark : (themeOverride == "light" ? .light : nil))
-        .animation(.easeOut(duration: 0.16), value: drawer)
     }
 
     // MARK: Main Compact Popover (336px)
@@ -1849,9 +1858,9 @@ struct ToneTapPopoverRoot: View {
                         Button(action: { engine.toggleMasterMute() }) {
                             Image(systemName: engine.masterMuted ? "speaker.slash.fill" : "speaker.wave.2.fill")
                                 .font(.system(size: 11))
-                                .foregroundStyle(engine.masterMuted ? .red : p.textSecondary)
+                                .foregroundStyle(engine.masterMuted ? p.danger : p.textSecondary)
                                 .frame(width: 20, height: 20)
-                                .background(engine.masterMuted ? Color.red.opacity(0.15) : Color.clear, in: RoundedRectangle(cornerRadius: 4))
+                                .background(engine.masterMuted ? p.dangerSoft : Color.clear, in: RoundedRectangle(cornerRadius: 4))
                         }
                         .buttonStyle(.plain)
 
@@ -1942,7 +1951,7 @@ struct ToneTapPopoverRoot: View {
                                 Button(action: { engine.toggleInputMute() }) {
                                     Image(systemName: engine.inputMuted ? "mic.slash.fill" : "mic.fill")
                                         .font(.system(size: 10.5))
-                                        .foregroundStyle(engine.inputMuted ? .red : p.textSecondary)
+                                        .foregroundStyle(engine.inputMuted ? p.danger : p.textSecondary)
                                         .frame(width: 20, height: 20)
                                 }
                                 .buttonStyle(.plain)
@@ -2132,7 +2141,7 @@ struct ToneTapPopoverRoot: View {
                 Button(action: { engine.toggleMute(for: app) }) {
                     Image(systemName: s.muted ? "speaker.slash.fill" : "speaker.wave.2.fill")
                         .font(.system(size: 11))
-                        .foregroundStyle(s.muted ? .red : p.textSecondary)
+                        .foregroundStyle(s.muted ? p.danger : p.textSecondary)
                         .frame(width: 20, height: 20)
                 }
                 .buttonStyle(.plain)
@@ -2551,7 +2560,7 @@ struct ToneTapPopoverRoot: View {
                 if let presetError {
                     Text(presetError)
                         .font(.system(size: 10.5))
-                        .foregroundStyle(.red)
+                        .foregroundStyle(p.danger)
                         .frame(maxWidth: .infinity, alignment: .leading)
                 }
             }
@@ -2747,19 +2756,13 @@ struct ToneTapPopoverRoot: View {
                         .foregroundStyle(p.textPrimary)
                 }
 
-                HStack {
+                HStack(spacing: 12) {
                     Text("Appearance")
                         .font(.system(size: 12))
                         .foregroundStyle(p.textSecondary)
-                    Spacer()
-                    Picker("Theme", selection: $themeOverride) {
-                        Text("Dark").tag("dark")
-                        Text("Light").tag("light")
-                        Text("System").tag("system")
-                    }
-                    .pickerStyle(.segmented)
-                    .controlSize(.small)
-                    .frame(width: 180)
+                        .lineLimit(1)
+                    Spacer(minLength: 8)
+                    ThemeSegmentedControl(selection: $themeOverride, palette: p)
                 }
 
                 Rectangle().fill(p.divider).frame(height: 1)
@@ -2772,6 +2775,7 @@ struct ToneTapPopoverRoot: View {
                     HStack {
                         Image(systemName: "lock.shield")
                         Text("Open System Audio Recording Privacy")
+                            .lineLimit(1)
                         Spacer()
                         Image(systemName: "arrow.up.right")
                             .font(.system(size: 10))
@@ -2790,11 +2794,12 @@ struct ToneTapPopoverRoot: View {
                     NSApp.terminate(nil)
                 }) {
                     Text("Quit ToneTap")
-                        .font(.system(size: 12, weight: .medium))
-                        .foregroundStyle(.red)
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(p.danger)
                         .frame(maxWidth: .infinity)
                         .frame(height: 32)
-                        .background(Color.red.opacity(0.10), in: RoundedRectangle(cornerRadius: 8))
+                        .background(p.dangerSoft, in: RoundedRectangle(cornerRadius: 8))
+                        .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(p.danger.opacity(0.28), lineWidth: 1))
                 }
                 .buttonStyle(.plain)
             }
@@ -2841,26 +2846,75 @@ struct ToneTapPopoverRoot: View {
 
 // MARK: - Custom Native Controls (Matching Web Preview)
 
+private struct ThemeSegmentedControl: View {
+    @Binding var selection: String
+    let palette: ToneTapPalette
+
+    private let options: [(id: String, label: String)] = [
+        ("dark", "Dark"),
+        ("light", "Light"),
+        ("system", "System"),
+    ]
+
+    var body: some View {
+        HStack(spacing: 2) {
+            ForEach(options, id: \\.id) { option in
+                let isSelected = selection == option.id
+                Button(action: { selection = option.id }) {
+                    Text(option.label)
+                        .font(.system(size: 11, weight: isSelected ? .semibold : .medium))
+                        .foregroundStyle(isSelected ? Color.white : palette.textSecondary)
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
+                        .padding(.horizontal, 10)
+                        .frame(height: 22)
+                        .background(
+                            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                .fill(isSelected ? palette.accent : Color.clear)
+                        )
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(2)
+        .background(palette.recessedBg, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .strokeBorder(palette.subtleBorder, lineWidth: 1)
+        )
+    }
+}
+
 private struct WindowTransparencyBridge: NSViewRepresentable {
+    let appearanceMode: String
+
+    private func configure(_ view: NSView) {
+        guard let window = view.window else { return }
+        window.isOpaque = false
+        window.backgroundColor = .clear
+        window.hasShadow = true
+        window.animationBehavior = .none
+        if appearanceMode == "dark" {
+            window.appearance = NSAppearance(named: .darkAqua)
+        } else if appearanceMode == "light" {
+            window.appearance = NSAppearance(named: .aqua)
+        } else {
+            window.appearance = nil
+        }
+    }
+
     func makeNSView(context: Context) -> NSView {
         let view = NSView()
         DispatchQueue.main.async {
-            if let window = view.window {
-                window.isOpaque = false
-                window.backgroundColor = .clear
-                window.hasShadow = true
-            }
+            configure(view)
         }
         return view
     }
 
     func updateNSView(_ nsView: NSView, context: Context) {
         DispatchQueue.main.async {
-            if let window = nsView.window {
-                window.isOpaque = false
-                window.backgroundColor = .clear
-                window.hasShadow = true
-            }
+            configure(nsView)
         }
     }
 }

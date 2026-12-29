@@ -188,6 +188,8 @@ test('generateSwiftPackageFiles targets macOS 26.0+ with live app/device discove
   assert.ok(appFile.content.includes('EqCurveCanvas'));
   assert.ok(appFile.content.includes('VerticalEqFader'));
   assert.ok(appFile.content.includes('WindowTransparencyBridge'));
+  assert.ok(appFile.content.includes('ThemeSegmentedControl'));
+  assert.ok(appFile.content.includes('animationBehavior = .none'));
   assert.ok(!appFile.content.includes('com.spotify.client'));
   assert.ok(!appFile.content.includes('studio-monitors'));
 
