@@ -1,0 +1,6 @@
+{
+  "name": "ToneTap",
+  "description": "Precision per-application audio volume, output routing, 10-band equalizer with custom presets, and menu bar control designed for macOS 27+.",
+  "requestFramePermissions": [],
+  "majorCapabilities": []
+}
