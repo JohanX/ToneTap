@@ -1,0 +1,45 @@
+import Foundation
+
+public struct AppAudioSettings: Codable, Equatable, Sendable {
+    public var volume: Float
+    public var muted: Bool
+    public var preferredOutputUID: String // "default" follows System Default
+    public var eqPresetID: String
+    public var eqEnabled: Bool
+    public var preampDB: Float
+    public var bandsDB: [Float]
+    public var highPassHz: Float
+    public var stereoPan: Float
+    public var overdriveEnabled: Bool
+    public var magicBoost: Bool
+    public var pinned: Bool
+
+    public static let standard = AppAudioSettings(
+        volume: 1.0,
+        muted: false,
+        preferredOutputUID: "default",
+        eqPresetID: "flat",
+        eqEnabled: true,
+        preampDB: 0.0,
+        bandsDB: Array(repeating: 0.0, count: 10),
+        highPassHz: 20.0,
+        stereoPan: 0.0,
+        overdriveEnabled: false,
+        magicBoost: false,
+        pinned: false
+    )
+
+    public var isUnityPassThrough: Bool {
+        let eqFlat = !eqEnabled || (
+            abs(preampDB) < 0.05 &&
+            highPassHz <= 20.5 &&
+            bandsDB.allSatisfy { abs($0) < 0.05 }
+        )
+        return !muted &&
+            !magicBoost &&
+            abs(volume - 1.0) < 0.01 &&
+            preferredOutputUID == "default" &&
+            eqFlat &&
+            abs(stereoPan) < 0.01
+    }
+}

@@ -1,128 +1,77 @@
 # ToneTap
 
-A compact menu bar audio controller designed as a SoundSource-style replacement for **macOS 26+ & 27+**. ToneTap provides per-application volume, output routing, a 10-band equalizer with custom presets, global L/R balance, and software-volume control for external USB audio interfaces that do not expose native macOS volume controls (such as the **M-Audio AIR 192|4** and **Focusrite Scarlett 2i2**).
-
-This repository contains two parts:
-
-1. **Interactive Web Menu Bar App** — A compact React + TypeScript + Web Audio interface for previewing layouts, auditioning EQ curves and stereo balance live in the browser, managing virtual buses, and persisting settings in `localStorage`.
-2. **Exportable macOS 26+ & 27+ Swift 6 App** — Generated from the **macOS 26+** drawer, targeting CoreAudio Process Taps (`AudioHardwareCreateProcessTap`) with **automatic live discovery of running apps and connected audio devices**, so you can compile and run native system-wide audio control on a Mac.
-
-> **Important:** A web browser cannot intercept system-wide macOS audio or create native `.dmg` installers. In the browser, ToneTap simulates routing, EQ, overdrive, and software attenuation using the Web Audio API with sample apps. To control your real running macOS apps and external USB interfaces system-wide, export the Swift 6 package from the **macOS 26+** panel and run `bash build-app.sh` on a Mac running macOS 26+ or 27+.
-
----
+A native Swift 6 menu bar audio controller for **macOS 26+**, built as a SoundSource-style replacement with no kernel extensions. ToneTap uses CoreAudio Process Taps to provide per-application volume, output routing, a 10-band equalizer with custom presets, global L/R balance, and software-volume control for external USB interfaces that do not expose native macOS volume controls (such as the **M-Audio AIR 192|4** and **Focusrite Scarlett 2i2**).
 
 ## Features
 
-### Compact Menu Bar Interface
-- **Streamlined popover** anchored under the top-right macOS-style menu bar, with progressive expansion only when you open app details, interfaces, or the Swift exporter.
-- **Light & Dark appearance** toggle with matched contrast across controls, faders, meters, and EQ curves.
-- **Keyboard & focus friendly** controls with tabular numeric readouts (`dB`, `%`, `kHz`, balance).
+- **Menu bar app with floating panels**: Native `NSStatusItem` with two independent borderless `NSPanel` windows — a compact main card and a side panel for per-app settings, audio interfaces, and system controls.
+- **Live app & device discovery**: Discovers running applications via `NSWorkspace` and CoreAudio's process object list, resolves helper/sub-process audio streams back to their owning app, and detects connected CoreAudio input/output devices automatically.
+- **Per-app routing & 10-band EQ**: Click any app to set output routing, volume, mute, overdrive (up to 400%), Magic Boost, stereo pan, high-pass filter, and a 10-band EQ (`32 Hz`–`16 kHz`) with a draggable frequency-response curve and built-in or custom presets.
+- **System audio controls**: System output volume, mute, input selection, and global L/R balance straight from the main popover.
+- **External USB interface support**: Automatically detects interfaces without hardware volume support and uses software attenuation instead, with a per-device override in the **Interfaces** panel.
+- **Themes**: Dark, Light, and System appearance, with live updates when macOS appearance changes.
+- **Persistence**: App settings, custom presets, software-volume overrides, master state, and theme are stored in `UserDefaults`.
 
-### System Audio & External USB Interface Support
-- **System Output volume, mute, and device switcher** right at the top of the popover.
-- **Global L/R stereo balance slider** with center detent tick, numeric readout (`Center`, `L X%`, `R X%`), click-to-center reset, and double-click centering.
-- **Software volume fallback for external soundcards**: class-compliant USB audio interfaces like the **M-Audio AIR 192|4** (`192 kHz · 24-bit`) and **Focusrite Scarlett 2i2** do not expose `kAudioHardwareServiceDeviceProperty_VirtualMainVolume` in macOS. ToneTap automatically detects/marks them for software attenuation (`Software volume active`) and lets you toggle software volume override for any interface in the **Interfaces** panel.
-- **Expandable Input & FX controls** for microphone input selection/gain and macOS Sound Effects volume/mute.
+## Requirements
 
-### Per-Application Routing & 10-Band Equalizer
-Clicking any application in the list opens its unified side panel containing both **Routing** and **10-Band Equalizer**:
-- **Output routing dropdown** — Route each app to *System Default* or any connected hardware interface or virtual bus, showing transport type and whether the target uses `Hardware` or `Software Vol`.
-- **Per-app signal options** — Overdrive boost (up to 400%), Magic Boost, Solo, Mute, Pin to top, live Web Audio **Listen** audition, and Remove.
-- **Interactive 10-band EQ curve** — Drag nodes directly on the frequency response curve or use the 10 vertical sliders (`32 Hz` – `16 kHz`) plus **Preamp** (`-12 dB` to `+12 dB`), **Flat** reset, and **EQ On / Bypass** toggle.
-- **Streamlined preset dropdown** — Grouped into **Custom Presets** and **Built-in Presets** (*Flat*, *Studio Reference*, *Bass Boost*, *Vocal Clarity*, *Podcast Voice*, *Late Night*, *Acoustic*, *Electronic*, *Classical*, *Treble Sparkle*), with automatic **Custom (Modified)** status when you tweak a curve.
-- **Save & delete custom presets** — Save your current curve under a custom name and delete selected custom presets directly next to the dropdown.
-- **High-Pass Filter & App Pan** — Per-app rolloff (`Off` / `20–240 Hz`) and independent stereo panning.
+- macOS 26.0 or later (Apple Silicon)
+- Swift 6 toolchain (Command Line Tools or Xcode)
+- **System Audio Recording** permission when prompted
 
-### Audio Interfaces & Virtual Buses
-- View and configure connected output devices with sample rate selectors up to **`192 kHz`**.
-- Toggle **Software volume override** per device and set the default system output.
-- Create custom **Virtual Output Buses** (e.g., `Stream Mix 2ch` / multi-channel).
+## Build & Run
 
-### macOS 26+ & 27+ Swift 6 Package Exporter
-Inside the **macOS 26+** drawer, you can inspect, copy, download individual files, or download a bootstrap shell script (`create-tonetap-macos.sh`) that generates a complete Swift Package Manager project pre-populated with your EQ presets:
-- `Package.swift` — Targets `.macOS("26.0")` (compatible with macOS 26 and 27+).
-- `Sources/ToneTap/AudioTapEngine.swift` — Live discovery of **real running apps** (`NSWorkspace` + `kAudioHardwarePropertyProcessObjectList`) and **real connected CoreAudio output devices** (`kAudioHardwarePropertyDevices`), with per-app Process Taps, `deviceSupportsHardwareVolume(_:)`, `setMasterVolume(...)`, `setMasterBalance(_:)`, and `startGlobalSoftwareVolumeTap(...)` (excluding ToneTap's own PID to prevent feedback).
-- `Sources/ToneTap/EQProcessor.swift` — Real-time safe 10-band biquad EQ, High-Pass Filter, preamp, and stereo balance gain processing supporting both interleaved and non-interleaved stereo buffers.
-- `Sources/ToneTap/ToneTapApp.swift` — Native SwiftUI menu bar app showing real app icons, system output volume, global L/R balance, and expandable per-app Routing & 10-band EQ dropdowns.
-- `Info.plist` & `build-app.sh` — Packages and ad-hoc signs `ToneTap.app` with `NSAudioCaptureUsageDescription` so macOS grants System Audio Recording permission.
-- `README.md` — Native macOS build instructions.
+```bash
+./build-app.sh
+open build/ToneTap.app
+```
 
----
+`build-app.sh` builds the release binary, assembles `build/ToneTap.app` from `Packaging/Info.plist`, and ad-hoc signs the bundle. Grant **System Audio Recording** permission on first use.
+
+Because the app is ad-hoc signed, macOS may ask for permission again after rebuilding. If you download a release build from GitHub, Gatekeeper may require right-clicking the app and choosing **Open** the first time.
+
+## Tests
+
+```bash
+./Scripts/test.sh
+```
+
+The suite uses Swift Testing and covers built-in presets, settings persistence/codability, and real-time EQ/gain/balance/limiter processing. On Command Line Tools-only installations, `Scripts/test.sh` adds the CLT framework search paths that Swift Testing needs.
 
 ## Project Structure
 
 ```text
-src/
-├── audio/
-│   └── webAudioEngine.ts      # Live Web Audio audition graph (EQ, HPF, pan, master volume & balance)
-├── components/
-│   ├── SoundSourcePopover.tsx # Main compact menu bar popover + unified per-app/interfaces/macOS panels
-│   ├── MenuBar.tsx            # Top macOS-style menu bar with theme & popover toggles
-│   ├── EqCurve.tsx            # Interactive SVG 10-band frequency response curve & spectrum overlay
-│   ├── FaderSlider.tsx        # Precision horizontal volume, HPF, and pan slider
-│   ├── LevelMeter.tsx         # Live per-app segmented level meter
-│   ├── AddAppModal.tsx        # Modal to add apps to the web mixer preview
-│   └── AppGlyph.tsx           # App icon glyph component
-├── data/
-│   └── defaults.ts            # Demo devices/apps for the browser preview + built-in EQ presets
-├── types/
-│   └── audio.ts               # Shared TypeScript interfaces for apps, devices, presets, and system state
-├── utils/
-│   ├── audioMath.ts           # Pure DSP/dB/balance/EQ math & validation helpers
-│   ├── audioMath.test.ts      # Unit tests (node:test via tsx)
-│   └── swiftExport.ts         # Generates the macOS 26+/27+ Swift 6 / CoreAudio Process Tap package
-├── App.tsx                    # Root state, localStorage persistence, migration, and audio engine sync
-└── index.css                  # Tailwind CSS v4 styling, theme variables, and custom fader rules
+ToneTap/
+├── Package.swift
+├── Sources/
+│   ├── ToneTapCore/                    # Testable models, presets, audio engine, DSP
+│   │   ├── Models/
+│   │   ├── Audio/
+│   │   │   ├── AudioTapEngine.swift
+│   │   │   ├── AudioTapEngine+Discovery.swift
+│   │   │   ├── AudioTapEngine+Volume.swift
+│   │   │   ├── AudioTapEngine+Settings.swift
+│   │   │   ├── AudioTapEngine+Taps.swift
+│   │   │   ├── AudioTapEngine+Listeners.swift
+│   │   │   ├── AudioTapEngine+Persistence.swift
+│   │   │   └── EQProcessor.swift
+│   │   └── BuiltInPresets.swift
+│   └── ToneTap/                        # Thin AppKit/SwiftUI executable
+│       ├── ToneTapApp.swift
+│       ├── App/
+│       └── UI/
+│           └── Controls/
+├── Tests/ToneTapCoreTests/
+├── Packaging/Info.plist
+├── Scripts/test.sh
+└── build-app.sh
 ```
 
----
+## Architecture
 
-## Getting Started
-
-### Prerequisites
-- Node.js 20+ (22+ recommended)
-- npm (or bun)
-
-### Install & Run Locally
-
-```bash
-npm install
-npm run dev
-```
-
-Open `http://localhost:3000` in your browser.
-
-### Available Scripts
-
-| Command | Description |
-| --- | --- |
-| `npm run dev` | Start the Vite dev server on port 3000 |
-| `npm run build` | Build the production bundle into `dist/` |
-| `npm run preview` | Preview the built app locally |
-| `npm run lint` | Type-check the codebase with `tsc --noEmit` |
-| `npx tsx --test src/utils/audioMath.test.ts` | Run the unit test suite for DSP math and Swift export |
-
----
-
-## Building the Native macOS 26+ / 27+ App
-
-1. Open ToneTap in your browser and click **macOS 26+** at the bottom of the popover.
-2. Download the bootstrap script (`create-tonetap-macos.sh`) or copy the individual files.
-3. On a Mac running macOS 26+ or 27+ with Xcode / Swift 6 installed:
-   ```bash
-   bash create-tonetap-macos.sh
-   cd ToneTap
-   bash build-app.sh
-   open ToneTap.app
-   ```
-4. Grant **System Audio Recording** permission when prompted so CoreAudio Process Taps can intercept running apps and apply software volume/balance to external USB interfaces.
-
----
-
-## Contributing
-
-Contributions, issues, and feature requests are welcome. Please run `npm run lint`, `npm run build`, and `npx tsx --test src/utils/audioMath.test.ts` before opening a pull request.
+- **`ToneTapCore`** is a library target containing all audio engine logic, CoreAudio process tap lifecycle, device discovery/attribution, CoreAudio property helpers, EQ/DSP processing, persistence, and data models. It has no SwiftUI/AppKit UI code, so it can be tested directly with `swift test` via `Scripts/test.sh`.
+- **`ToneTap`** is the executable target: app entry point, status item/panel delegate, SwiftUI views, and reusable native controls.
+- **`EQProcessor`** is real-time safe: it uses an `os_unfair_lock` try-lock around coefficient/gain state, inline vDSP biquad filtering, soft limiting, and lock-free peak metering.
 
 ## License
 
-This project is licensed under the [MIT License](LICENSE).
+MIT — see [LICENSE](LICENSE).

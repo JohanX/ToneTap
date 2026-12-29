@@ -1,8 +1,9 @@
-node_modules/
+.build/
 build/
+.swiftpm/
 dist/
-coverage/
+*.app
+*.xcodeproj/xcuserdata/
 .DS_Store
 *.log
 .env*
-!.env.example
