@@ -74,6 +74,17 @@ public struct OutputAudioDevice: Identifiable, Equatable, Sendable {
     public let isDefault: Bool
 }
 
+public struct InputAudioDevice: Identifiable, Equatable, Sendable {
+    public var id: String { uid }
+    public let objectID: AudioObjectID
+    public let uid: String
+    public let name: String
+    public let transport: String
+    public let sampleRate: Double
+    public let inputChannels: Int
+    public let isDefault: Bool
+}
+
 public struct RunningAudioApp: Identifiable {
     public var id: String { bundleID }
     public let bundleID: String
@@ -95,6 +106,8 @@ public struct AppAudioSettings: Codable, Equatable, Sendable {
     public var highPassHz: Float
     public var stereoPan: Float
     public var overdriveEnabled: Bool
+    public var magicBoost: Bool
+    public var pinned: Bool
 
     public static let standard = AppAudioSettings(
         volume: 1.0,
@@ -106,7 +119,9 @@ public struct AppAudioSettings: Codable, Equatable, Sendable {
         bandsDB: Array(repeating: 0.0, count: 10),
         highPassHz: 20.0,
         stereoPan: 0.0,
-        overdriveEnabled: false
+        overdriveEnabled: false,
+        magicBoost: false,
+        pinned: false
     )
 
     public var isUnityPassThrough: Bool {
@@ -116,6 +131,7 @@ public struct AppAudioSettings: Codable, Equatable, Sendable {
             bandsDB.allSatisfy { abs($0) < 0.05 }
         )
         return !muted &&
+            !magicBoost &&
             abs(volume - 1.0) < 0.01 &&
             preferredOutputUID == "default" &&
             eqFlat &&
@@ -131,11 +147,8 @@ public struct EQPreset: Identifiable, Codable, Equatable, Sendable {
     public var isCustom: Bool = false
 }
 
-// MARK: - Live CoreAudio Process Tap Engine (macOS 26+)
+// MARK: - Live CoreAudio Process Tap Engine (macOS 26+ & 27+)
 
-/// Discovers real running applications and real connected CoreAudio output devices,
-/// and applies per-app volume, routing, 10-band EQ, pan, and external-interface
-/// software volume/balance using CoreAudio Process Taps (no kernel extension).
 @MainActor
 public final class AudioTapEngine: ObservableObject {
     private let logger = Logger(subsystem: "com.tonetap.macos", category: "AudioTapEngine")
@@ -145,7 +158,6 @@ public final class AudioTapEngine: ObservableObject {
     private let forceSoftwareKey = "tonetap.forceSoftwareByUID.v1"
     private let masterStateKey = "tonetap.masterState.v1"
 
-    // Real-time tap state per bundleID
     private struct ActiveTapHandle {
         let tapID: AudioObjectID
         let aggregateID: AudioObjectID
@@ -158,21 +170,28 @@ public final class AudioTapEngine: ObservableObject {
     private var activeTaps: [String: ActiveTapHandle] = [:]
     private var globalTapHandle: ActiveTapHandle?
     nonisolated(unsafe) private var pollTask: Task<Void, Never>?
+    nonisolated(unsafe) private var meterTask: Task<Void, Never>?
     nonisolated(unsafe) private var workspaceObservers: [NSObjectProtocol] = []
     nonisolated(unsafe) private var hardwareListenerBlock: AudioObjectPropertyListenerBlock?
     nonisolated(unsafe) private var defaultOutputListenerBlock: AudioObjectPropertyListenerBlock?
+    nonisolated(unsafe) private var defaultInputListenerBlock: AudioObjectPropertyListenerBlock?
     nonisolated(unsafe) private var processListListenerBlock: AudioObjectPropertyListenerBlock?
 
     @Published public private(set) var outputDevices: [OutputAudioDevice] = []
+    @Published public private(set) var inputDevices: [InputAudioDevice] = []
     @Published public private(set) var defaultOutputDevice: OutputAudioDevice?
+    @Published public private(set) var defaultInputDevice: InputAudioDevice?
     @Published public private(set) var runningApps: [RunningAudioApp] = []
     @Published public private(set) var appSettings: [String: AppAudioSettings] = [:]
     @Published public private(set) var customPresets: [EQPreset] = []
     @Published public private(set) var forceSoftwareByUID: [String: Bool] = [:]
+    @Published public private(set) var appLevels: [String: Float] = [:]
 
     @Published public var masterVolume: Float = 0.75
     @Published public var masterMuted: Bool = false
     @Published public var masterBalance: Float = 0.0 // -1.0 (L) ... +1.0 (R)
+    @Published public var inputVolume: Float = 0.8
+    @Published public var inputMuted: Bool = false
     @Published public private(set) var softwareVolumeActive: Bool = false
     @Published public private(set) var activeTapCount: Int = 0
     @Published public private(set) var lastError: String?
@@ -180,6 +199,10 @@ public final class AudioTapEngine: ObservableObject {
 
     public var allPresets: [EQPreset] {
         SeedConfiguration.builtInPresets + customPresets
+    }
+
+    public var builtInPresets: [EQPreset] {
+        SeedConfiguration.builtInPresets
     }
 
     public var displayedApps: [RunningAudioApp] {
@@ -194,16 +217,18 @@ public final class AudioTapEngine: ObservableObject {
         refreshDevices()
         refreshRunningApps()
         syncMasterStateFromHardwareIfApplicable()
+        syncInputStateFromHardware()
         installListeners()
         startPollingPlayingState()
+        startMeteringLoop()
     }
 
     deinit {
         pollTask?.cancel()
+        meterTask?.cancel()
         for obs in workspaceObservers {
             NSWorkspace.shared.notificationCenter.removeObserver(obs)
         }
-        // Best-effort cleanup of CoreAudio listeners
         let systemObj = AudioObjectID(kAudioObjectSystemObject)
         if let block = hardwareListenerBlock {
             var addr = AudioObjectPropertyAddress(
@@ -221,6 +246,14 @@ public final class AudioTapEngine: ObservableObject {
             )
             AudioObjectRemovePropertyListenerBlock(systemObj, &addr, DispatchQueue.main, block)
         }
+        if let block = defaultInputListenerBlock {
+            var addr = AudioObjectPropertyAddress(
+                mSelector: kAudioHardwarePropertyDefaultInputDevice,
+                mScope: kAudioObjectPropertyScopeGlobal,
+                mElement: kAudioObjectPropertyElementMain
+            )
+            AudioObjectRemovePropertyListenerBlock(systemObj, &addr, DispatchQueue.main, block)
+        }
         if let block = processListListenerBlock {
             var addr = AudioObjectPropertyAddress(
                 mSelector: kAudioHardwarePropertyProcessObjectList,
@@ -233,10 +266,15 @@ public final class AudioTapEngine: ObservableObject {
 
     public func shutdownAllTaps() {
         pollTask?.cancel()
+        meterTask?.cancel()
         for bundleID in Array(activeTaps.keys) {
             stopTap(for: bundleID)
         }
         stopGlobalSoftwareTap()
+    }
+
+    public func isAppTapped(_ bundleID: String) -> Bool {
+        activeTaps[bundleID] != nil
     }
 
     // MARK: - Device & App Discovery
@@ -261,12 +299,12 @@ public final class AudioTapEngine: ObservableObject {
             return
         }
 
-        let defaultID = getDefaultOutputDeviceID()
-        var discovered: [OutputAudioDevice] = []
+        let defaultOutID = getDefaultDeviceID(selector: kAudioHardwarePropertyDefaultOutputDevice)
+        let defaultInID = getDefaultDeviceID(selector: kAudioHardwarePropertyDefaultInputDevice)
+        var outputs: [OutputAudioDevice] = []
+        var inputs: [InputAudioDevice] = []
 
         for devID in deviceIDs {
-            let outChannels = getOutputChannelCount(devID)
-            guard outChannels > 0 else { continue }
             guard let uid = getStringProperty(devID, selector: kAudioDevicePropertyDeviceUID),
                   !uid.hasPrefix("com.tonetap.agg.") else { continue }
             let name = getStringProperty(devID, selector: kAudioDevicePropertyDeviceNameCFString) ?? uid
@@ -275,27 +313,48 @@ public final class AudioTapEngine: ObservableObject {
             }
             let transport = getTransportLabel(devID)
             let sampleRate = getNominalSampleRate(devID)
-            let hasHWVol = deviceSupportsHardwareVolume(devID)
 
-            discovered.append(OutputAudioDevice(
-                objectID: devID,
-                uid: uid,
-                name: name,
-                transport: transport,
-                sampleRate: sampleRate,
-                outputChannels: outChannels,
-                hasHardwareVolume: hasHWVol,
-                isDefault: devID == defaultID
-            ))
+            let outChannels = getChannelCount(devID, scope: kAudioDevicePropertyScopeOutput)
+            if outChannels > 0 {
+                outputs.append(OutputAudioDevice(
+                    objectID: devID,
+                    uid: uid,
+                    name: name,
+                    transport: transport,
+                    sampleRate: sampleRate,
+                    outputChannels: outChannels,
+                    hasHardwareVolume: deviceSupportsHardwareVolume(devID),
+                    isDefault: devID == defaultOutID
+                ))
+            }
+
+            let inChannels = getChannelCount(devID, scope: kAudioDevicePropertyScopeInput)
+            if inChannels > 0 {
+                inputs.append(InputAudioDevice(
+                    objectID: devID,
+                    uid: uid,
+                    name: name,
+                    transport: transport,
+                    sampleRate: sampleRate,
+                    inputChannels: inChannels,
+                    isDefault: devID == defaultInID
+                ))
+            }
         }
 
-        discovered.sort {
+        outputs.sort {
+            if $0.isDefault != $1.isDefault { return $0.isDefault }
+            return $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending
+        }
+        inputs.sort {
             if $0.isDefault != $1.isDefault { return $0.isDefault }
             return $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending
         }
 
-        outputDevices = discovered
-        defaultOutputDevice = discovered.first(where: { $0.isDefault }) ?? discovered.first
+        outputDevices = outputs
+        inputDevices = inputs
+        defaultOutputDevice = outputs.first(where: { $0.isDefault }) ?? outputs.first
+        defaultInputDevice = inputs.first(where: { $0.isDefault }) ?? inputs.first
         updateSoftwareVolumeMode()
     }
 
@@ -319,7 +378,6 @@ public final class AudioTapEngine: ObservableObject {
 
         var byBundle: [String: RunningAudioApp] = [:]
 
-        // 1. Include all regular GUI apps currently running on macOS
         for app in NSWorkspace.shared.runningApplications {
             guard app.activationPolicy == .regular,
                   app.processIdentifier != myPID,
@@ -344,7 +402,6 @@ public final class AudioTapEngine: ObservableObject {
             )
         }
 
-        // 2. Also include any non-GUI audio helper process currently outputting audio whose parent app isn't listed yet
         for proc in audioProcesses where proc.isPlaying && proc.pid != myPID {
             guard let bundleID = proc.bundleID, !bundleID.isEmpty, byBundle[bundleID] == nil else { continue }
             let running = NSRunningApplication(processIdentifier: proc.pid)
@@ -359,6 +416,9 @@ public final class AudioTapEngine: ObservableObject {
         }
 
         let sorted = byBundle.values.sorted {
+            let aPin = settings(for: $0.bundleID).pinned
+            let bPin = settings(for: $1.bundleID).pinned
+            if aPin != bPin { return aPin }
             if $0.isPlayingAudio != $1.isPlayingAudio { return $0.isPlayingAudio }
             let aTapped = activeTaps[$0.bundleID] != nil
             let bTapped = activeTaps[$1.bundleID] != nil
@@ -368,17 +428,14 @@ public final class AudioTapEngine: ObservableObject {
 
         runningApps = sorted
 
-        // Clean up taps for apps that quit
         let liveBundleIDs = Set(sorted.map(\.bundleID))
         for bundleID in Array(activeTaps.keys) where !liveBundleIDs.contains(bundleID) {
             stopTap(for: bundleID)
         }
     }
 
-    // MARK: - System Output Volume, Balance & External USB Software Volume
+    // MARK: - System Output & Input Volume, Balance, External USB Software Volume
 
-    /// Checks whether a device exposes *settable* hardware volume control.
-    /// Class-compliant USB interfaces like M-Audio AIR 192|4 return false.
     public func deviceSupportsHardwareVolume(_ deviceID: AudioObjectID) -> Bool {
         var virtualMain = AudioObjectPropertyAddress(
             mSelector: kAudioHardwareServiceDeviceProperty_VirtualMainVolume,
@@ -403,6 +460,14 @@ public final class AudioTapEngine: ObservableObject {
             }
         }
         return false
+    }
+
+    public func countAppsRouted(to device: OutputAudioDevice) -> Int {
+        runningApps.reduce(0) { total, app in
+            let pref = settings(for: app.bundleID).preferredOutputUID
+            let targetUID = pref == "default" ? defaultOutputDevice?.uid : pref
+            return total + (targetUID == device.uid ? 1 : 0)
+        }
     }
 
     public func isSoftwareVolumeForced(for device: OutputAudioDevice) -> Bool {
@@ -437,13 +502,74 @@ public final class AudioTapEngine: ObservableObject {
             lastError = nil
             refreshDevices()
             syncMasterStateFromHardwareIfApplicable()
-            // Restart any apps following "default"
             for app in runningApps where settings(for: app.bundleID).preferredOutputUID == "default" {
                 if activeTaps[app.bundleID] != nil {
                     reconcileTap(for: app)
                 }
             }
             applyMasterOutputState()
+        }
+    }
+
+    public func setDefaultInputDevice(_ device: InputAudioDevice) {
+        var mutableID = device.objectID
+        var address = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyDefaultInputDevice,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        let status = AudioObjectSetPropertyData(
+            AudioObjectID(kAudioObjectSystemObject),
+            &address,
+            0,
+            nil,
+            UInt32(MemoryLayout<AudioObjectID>.size),
+            &mutableID
+        )
+        if status == noErr {
+            refreshDevices()
+            syncInputStateFromHardware()
+        }
+    }
+
+    public func setInputVolume(_ volume: Float) {
+        inputVolume = max(0.0, min(1.0, volume))
+        if inputVolume > 0 && inputMuted { inputMuted = false }
+        applyInputVolumeToHardware()
+    }
+
+    public func toggleInputMute() {
+        inputMuted.toggle()
+        applyInputVolumeToHardware()
+    }
+
+    private func syncInputStateFromHardware() {
+        guard let dev = defaultInputDevice else { return }
+        var addr = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyVolumeScalar,
+            mScope: kAudioDevicePropertyScopeInput,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var vol: Float32 = inputVolume
+        var size = UInt32(MemoryLayout<Float32>.size)
+        if AudioObjectGetPropertyData(dev.objectID, &addr, 0, nil, &size, &vol) == noErr {
+            inputVolume = max(0.0, min(1.0, vol))
+        }
+    }
+
+    private func applyInputVolumeToHardware() {
+        guard let dev = defaultInputDevice else { return }
+        var mutableVol: Float32 = inputMuted ? 0.0 : inputVolume
+        var addr = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyVolumeScalar,
+            mScope: kAudioDevicePropertyScopeInput,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        if AudioObjectHasProperty(dev.objectID, &addr) {
+            AudioObjectSetPropertyData(dev.objectID, &addr, 0, nil, UInt32(MemoryLayout<Float32>.size), &mutableVol)
+        } else {
+            addr.mElement = 1
+            AudioObjectSetPropertyData(dev.objectID, &addr, 0, nil, UInt32(MemoryLayout<Float32>.size), &mutableVol)
         }
     }
 
@@ -514,7 +640,6 @@ public final class AudioTapEngine: ObservableObject {
                 &mutableVol
             )
         } else {
-            // Software volume & L/R balance path for M-Audio AIR 192|4 and other external USB interfaces
             if globalTapHandle == nil || globalTapHandle?.targetDeviceUID != device.uid {
                 stopGlobalSoftwareTap()
                 do {
@@ -629,7 +754,7 @@ public final class AudioTapEngine: ObservableObject {
         if outputUID == "default" {
             return "Default"
         }
-        return outputDevices.first(where: { $0.uid == outputUID })?.name ?? "Disconnected Device"
+        return outputDevices.first(where: { $0.uid == outputUID })?.name ?? "Disconnected"
     }
 
     public func presetDisplayName(for presetID: String) -> String {
@@ -721,6 +846,10 @@ public final class AudioTapEngine: ObservableObject {
 
     // MARK: - Per-App Tap Lifecycle
 
+    private func effectivePreamp(for s: AppAudioSettings) -> Float {
+        s.preampDB + (s.magicBoost ? 2.5 : 0.0)
+    }
+
     private func reconcileTap(for app: RunningAudioApp) {
         let s = settings(for: app.bundleID)
 
@@ -743,19 +872,17 @@ public final class AudioTapEngine: ObservableObject {
             : (translatePIDToProcessObject(app.pid) ?? AudioObjectID(kAudioObjectUnknown))
 
         guard processObj != AudioObjectID(kAudioObjectUnknown) else {
-            // App has not initialized an audio object yet — it will be picked up by the process list listener
             return
         }
 
         if let existing = activeTaps[app.bundleID],
            existing.targetDeviceUID == target.uid,
            existing.targetProcessID == processObj {
-            // Update parameters lock-free in-place
             existing.processor.configure(
                 bandsDB: s.bandsDB,
-                preampDB: s.preampDB,
+                preampDB: effectivePreamp(for: s),
                 highPassHz: s.highPassHz,
-                enabled: s.eqEnabled
+                enabled: s.eqEnabled || s.magicBoost
             )
             existing.processor.setGain(s.muted ? 0.0 : s.volume)
             existing.processor.setBalance(s.stereoPan)
@@ -793,9 +920,9 @@ public final class AudioTapEngine: ObservableObject {
         let processor = EQProcessor(sampleRate: targetDevice.sampleRate > 0 ? targetDevice.sampleRate : 48_000)
         processor.configure(
             bandsDB: settings.bandsDB,
-            preampDB: settings.preampDB,
+            preampDB: effectivePreamp(for: settings),
             highPassHz: settings.highPassHz,
-            enabled: settings.eqEnabled
+            enabled: settings.eqEnabled || settings.magicBoost
         )
         processor.setGain(settings.muted ? 0.0 : settings.volume)
         processor.setBalance(settings.stereoPan)
@@ -865,17 +992,18 @@ public final class AudioTapEngine: ObservableObject {
             AudioHardwareDestroyAggregateDevice(handle.aggregateID)
             AudioHardwareDestroyProcessTap(handle.tapID)
             activeTapCount = activeTaps.count + (globalTapHandle != nil ? 1 : 0)
+            appLevels[bundleID] = 0
         }
     }
 
     private func describeTapError(_ status: OSStatus) -> String {
         if status == kAudioHardwareIllegalOperationError {
-            return "System Audio Recording permission is required. Package via build-app.sh and enable ToneTap in System Settings → Privacy & Security → System Audio Recording."
+            return "System Audio Recording permission is required. Enable ToneTap in System Settings → Privacy & Security → System Audio Recording."
         }
-        return "CoreAudio Process Tap failed (OSStatus \\(status)). Make sure you run ToneTap.app (via bash build-app.sh) and grant System Audio Recording permission."
+        return "CoreAudio Process Tap failed (OSStatus \\(status)). Make sure you launch ToneTap.app and grant System Audio Recording permission."
     }
 
-    // MARK: - Listeners & Polling
+    // MARK: - Listeners, Polling & Live Peak Metering
 
     private func installListeners() {
         let systemObj = AudioObjectID(kAudioObjectSystemObject)
@@ -894,20 +1022,34 @@ public final class AudioTapEngine: ObservableObject {
         hardwareListenerBlock = devBlock
         AudioObjectAddPropertyListenerBlock(systemObj, &devAddr, DispatchQueue.main, devBlock)
 
-        var defAddr = AudioObjectPropertyAddress(
+        var defOutAddr = AudioObjectPropertyAddress(
             mSelector: kAudioHardwarePropertyDefaultOutputDevice,
             mScope: kAudioObjectPropertyScopeGlobal,
             mElement: kAudioObjectPropertyElementMain
         )
-        let defBlock: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
+        let defOutBlock: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
             Task { @MainActor in
                 self?.refreshDevices()
                 self?.syncMasterStateFromHardwareIfApplicable()
                 self?.applyMasterOutputState()
             }
         }
-        defaultOutputListenerBlock = defBlock
-        AudioObjectAddPropertyListenerBlock(systemObj, &defAddr, DispatchQueue.main, defBlock)
+        defaultOutputListenerBlock = defOutBlock
+        AudioObjectAddPropertyListenerBlock(systemObj, &defOutAddr, DispatchQueue.main, defOutBlock)
+
+        var defInAddr = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyDefaultInputDevice,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        let defInBlock: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
+            Task { @MainActor in
+                self?.refreshDevices()
+                self?.syncInputStateFromHardware()
+            }
+        }
+        defaultInputListenerBlock = defInBlock
+        AudioObjectAddPropertyListenerBlock(systemObj, &defInAddr, DispatchQueue.main, defInBlock)
 
         var procAddr = AudioObjectPropertyAddress(
             mSelector: kAudioHardwarePropertyProcessObjectList,
@@ -942,13 +1084,37 @@ public final class AudioTapEngine: ObservableObject {
                 try? await Task.sleep(for: .seconds(2))
                 guard let self else { break }
                 self.refreshRunningApps()
-                // Activate saved non-unity taps automatically once an app starts playing
                 for app in self.runningApps where app.isPlayingAudio {
                     let s = self.settings(for: app.bundleID)
                     if !s.isUnityPassThrough && self.activeTaps[app.bundleID] == nil {
                         self.reconcileTap(for: app)
                     }
                 }
+            }
+        }
+    }
+
+    private func startMeteringLoop() {
+        meterTask = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .milliseconds(90))
+                guard let self else { break }
+                var next: [String: Float] = [:]
+                for app in self.runningApps {
+                    let s = self.settings(for: app.bundleID)
+                    if s.muted {
+                        next[app.bundleID] = 0
+                    } else if let handle = self.activeTaps[app.bundleID] {
+                        let peak = handle.processor.consumePeakLevel()
+                        next[app.bundleID] = min(1.0, peak)
+                    } else if app.isPlayingAudio {
+                        // Subtle activity indicator when CoreAudio reports active output in pass-through mode
+                        next[app.bundleID] = 0.25
+                    } else {
+                        next[app.bundleID] = 0
+                    }
+                }
+                self.appLevels = next
             }
         }
     }
@@ -1023,11 +1189,11 @@ public final class AudioTapEngine: ObservableObject {
         return processObjectID
     }
 
-    private func getDefaultOutputDeviceID() -> AudioObjectID {
+    private func getDefaultDeviceID(selector: AudioObjectPropertySelector) -> AudioObjectID {
         var deviceID = AudioObjectID(kAudioObjectUnknown)
         var size = UInt32(MemoryLayout<AudioObjectID>.size)
         var address = AudioObjectPropertyAddress(
-            mSelector: kAudioHardwarePropertyDefaultOutputDevice,
+            mSelector: selector,
             mScope: kAudioObjectPropertyScopeGlobal,
             mElement: kAudioObjectPropertyElementMain
         )
@@ -1049,10 +1215,10 @@ public final class AudioTapEngine: ObservableObject {
         return ref.takeRetainedValue() as String
     }
 
-    private func getOutputChannelCount(_ deviceID: AudioObjectID) -> Int {
+    private func getChannelCount(_ deviceID: AudioObjectID, scope: AudioObjectPropertyScope) -> Int {
         var address = AudioObjectPropertyAddress(
             mSelector: kAudioDevicePropertyStreamConfiguration,
-            mScope: kAudioDevicePropertyScopeOutput,
+            mScope: scope,
             mElement: kAudioObjectPropertyElementMain
         )
         var dataSize: UInt32 = 0
@@ -1155,9 +1321,8 @@ import Foundation
 import os
 
 /// Real-time safe 10-band biquad peaking equalizer + high-pass filter using Accelerate/vDSP.
-/// Supports both interleaved stereo and non-interleaved stereo/mono CoreAudio buffers,
-/// separate preamp gain, overdrive (up to +12 dB / 400%), L/R balance attenuation,
-/// and soft-knee tanh limiting.
+/// Supports interleaved and non-interleaved CoreAudio buffers, preamp, overdrive (400%),
+/// L/R balance attenuation, soft-knee limiting, and lock-free peak metering.
 public final class EQProcessor: @unchecked Sendable {
     public static let frequencies: [Double] = [32, 64, 125, 250, 500, 1000, 2000, 4000, 8000, 16000]
 
@@ -1167,9 +1332,10 @@ public final class EQProcessor: @unchecked Sendable {
 
     private var linearGain: Float = 1.0
     private var preampGain: Float = 1.0
-    private var balance: Float = 0.0 // -1.0 (L) ... +1.0 (R)
+    private var balance: Float = 0.0
     private var eqEnabled: Bool = true
     private var hpfEnabled: Bool = false
+    private var latestPeak: Float = 0.0
 
     private var setupsL: [vDSP_biquad_Setup?] = Array(repeating: nil, count: 10)
     private var setupsR: [vDSP_biquad_Setup?] = Array(repeating: nil, count: 10)
@@ -1195,6 +1361,16 @@ public final class EQProcessor: @unchecked Sendable {
         if let hpfSetupR { vDSP_biquad_DestroySetup(hpfSetupR) }
         lock.deinitialize(count: 1)
         lock.deallocate()
+    }
+
+    public func consumePeakLevel() -> Float {
+        if os_unfair_lock_trylock(lock) {
+            let value = latestPeak
+            latestPeak *= 0.72
+            os_unfair_lock_unlock(lock)
+            return value
+        }
+        return latestPeak
     }
 
     public func setGain(_ gain: Float) {
@@ -1263,7 +1439,6 @@ public final class EQProcessor: @unchecked Sendable {
         let inBuffers = UnsafeMutableAudioBufferListPointer(UnsafeMutablePointer(mutating: input))
         let outBuffers = UnsafeMutableAudioBufferListPointer(output)
 
-        // Zero output first so extra channels on multi-channel USB interfaces stay silent
         for outBuf in outBuffers {
             if let data = outBuf.mData, outBuf.mDataByteSize > 0 {
                 memset(data, 0, Int(outBuf.mDataByteSize))
@@ -1272,7 +1447,6 @@ public final class EQProcessor: @unchecked Sendable {
 
         guard !inBuffers.isEmpty, !outBuffers.isEmpty else { return }
 
-        // Avoid blocking the real-time audio thread if UI is swapping setups
         let locked = os_unfair_lock_trylock(lock)
         defer {
             if locked { os_unfair_lock_unlock(lock) }
@@ -1281,11 +1455,11 @@ public final class EQProcessor: @unchecked Sendable {
         let gain = linearGain * preampGain
         let leftGain = gain * (balance > 0 ? max(0.0, 1.0 - balance) : 1.0)
         let rightGain = gain * (balance < 0 ? max(0.0, 1.0 + balance) : 1.0)
+        var blockPeak: Float = 0.0
 
         let inCount = inBuffers.count
         let outCount = outBuffers.count
 
-        // Case 1: Interleaved buffer (common with CoreAudio Process Taps)
         if inCount == 1 && outCount == 1 {
             let inBuf = inBuffers[0]
             let outBuf = outBuffers[0]
@@ -1330,13 +1504,20 @@ public final class EQProcessor: @unchecked Sendable {
             }
 
             for i in 0..<(frameCount * channels) {
-                let s = outPtr[i]
-                if s > 0.92 || s < -0.92 { outPtr[i] = tanhf(s) }
+                var s = outPtr[i]
+                if s > 0.92 || s < -0.92 {
+                    s = tanhf(s)
+                    outPtr[i] = s
+                }
+                let a = abs(s)
+                if a > blockPeak { blockPeak = a }
+            }
+            if locked && blockPeak > latestPeak {
+                latestPeak = min(1.0, blockPeak)
             }
             return
         }
 
-        // Case 2: Non-interleaved buffers (one AudioBuffer per channel)
         let bufferCount = min(inCount, outCount)
         for ch in 0..<bufferCount {
             let inBuf = inBuffers[ch]
@@ -1376,9 +1557,17 @@ public final class EQProcessor: @unchecked Sendable {
             vDSP_vsmul(outPtr, 1, &chGain, outPtr, 1, vDSP_Length(frameCount))
 
             for i in 0..<frameCount {
-                let s = outPtr[i]
-                if s > 0.92 || s < -0.92 { outPtr[i] = tanhf(s) }
+                var s = outPtr[i]
+                if s > 0.92 || s < -0.92 {
+                    s = tanhf(s)
+                    outPtr[i] = s
+                }
+                let a = abs(s)
+                if a > blockPeak { blockPeak = a }
             }
+        }
+        if locked && blockPeak > latestPeak {
+            latestPeak = min(1.0, blockPeak)
         }
     }
 
@@ -1423,474 +1612,1198 @@ struct ToneTapApp: App {
     @StateObject private var engine = AudioTapEngine()
 
     var body: some Scene {
-        MenuBarExtra("ToneTap", systemImage: "slider.horizontal.3") {
-            MenuBarPopoverView(engine: engine)
-                .frame(width: 376)
+        MenuBarExtra {
+            ToneTapPopoverRoot(engine: engine)
+        } label: {
+            HStack(spacing: 4) {
+                Image(systemName: engine.masterMuted ? "speaker.slash.fill" : "slider.horizontal.3")
+                Text(engine.masterMuted ? "Muted" : "\\(Int((engine.masterVolume * 100).rounded()))%")
+                    .font(.system(size: 11, weight: .medium, design: .monospaced))
+            }
         }
         .menuBarExtraStyle(.window)
     }
 }
 
-struct MenuBarPopoverView: View {
+// MARK: - Design Tokens (Matches Web Preview)
+
+private struct ToneTapPalette {
+    let isDark: Bool
+
+    var glassFill: Color { isDark ? Color(red: 0.085, green: 0.095, blue: 0.125).opacity(0.92) : Color.white.opacity(0.93) }
+    var border: Color { isDark ? Color.white.opacity(0.14) : Color.black.opacity(0.13) }
+    var subtleBorder: Color { isDark ? Color.white.opacity(0.08) : Color.black.opacity(0.08) }
+    var divider: Color { isDark ? Color.white.opacity(0.08) : Color.black.opacity(0.07) }
+    var controlBg: Color { isDark ? Color.white.opacity(0.05) : Color.black.opacity(0.03) }
+    var controlHover: Color { isDark ? Color.white.opacity(0.08) : Color.black.opacity(0.06) }
+    var recessedBg: Color { isDark ? Color.black.opacity(0.32) : Color.black.opacity(0.035) }
+    var textPrimary: Color { isDark ? Color.white.opacity(0.95) : Color(red: 0.06, green: 0.09, blue: 0.16) }
+    var textSecondary: Color { isDark ? Color.white.opacity(0.56) : Color(red: 0.36, green: 0.42, blue: 0.50) }
+    var accent: Color { isDark ? Color(red: 0.231, green: 0.557, blue: 1.0) : Color(red: 0.039, green: 0.400, blue: 0.902) }
+    var accentSoft: Color { accent.opacity(isDark ? 0.16 : 0.10) }
+    var amber: Color { isDark ? Color(red: 0.96, green: 0.65, blue: 0.14) : Color(red: 0.85, green: 0.47, blue: 0.02) }
+    var amberSoft: Color { amber.opacity(isDark ? 0.20 : 0.14) }
+    var track: Color { isDark ? Color.white.opacity(0.14) : Color.black.opacity(0.12) }
+    var thumb: Color { isDark ? Color(red: 0.95, green: 0.96, blue: 0.97) : Color.white }
+}
+
+private enum SideDrawerMode: Equatable {
+    case none
+    case app(String) // bundleID
+    case interfaces
+    case system
+}
+
+// MARK: - Root Popover Shell (Compact 336px + Attached Left Side Panel)
+
+struct ToneTapPopoverRoot: View {
     @ObservedObject var engine: AudioTapEngine
-    @State private var expandedBundleID: String?
+    @Environment(\\.colorScheme) private var systemScheme
+    @AppStorage("tonetap.themeOverride") private var themeOverride: String = "dark"
+
+    @State private var drawer: SideDrawerMode = .none
+    @State private var showSystemDetails: Bool = false
+    @State private var showAllApps: Bool = false
     @State private var newPresetName: String = ""
     @State private var presetError: String?
 
-    private var macOSVersionLabel: String {
-        let v = ProcessInfo.processInfo.operatingSystemVersion
-        return "macOS \\(v.majorVersion).\\(v.minorVersion)"
+    private var isDark: Bool {
+        if themeOverride == "dark" { return true }
+        if themeOverride == "light" { return false }
+        return systemScheme == .dark
     }
 
+    private var p: ToneTapPalette { ToneTapPalette(isDark: isDark) }
+
     var body: some View {
+        HStack(alignment: .top, spacing: 10) {
+            if drawer != .none {
+                attachedSidePanel
+                    .frame(width: 480)
+                    .transition(.opacity.combined(with: .move(edge: .trailing)))
+            }
+
+            mainCompactPopover
+                .frame(width: 336)
+        }
+        .padding(8)
+        .fixedSize(horizontal: true, vertical: true)
+        .background(WindowTransparencyBridge())
+        .preferredColorScheme(themeOverride == "dark" ? .dark : (themeOverride == "light" ? .light : nil))
+        .animation(.easeOut(duration: 0.16), value: drawer)
+    }
+
+    // MARK: Main Compact Popover (336px)
+
+    private var mainCompactPopover: some View {
         VStack(alignment: .leading, spacing: 0) {
             // Header
-            HStack {
-                HStack(spacing: 6) {
-                    Image(systemName: "slider.horizontal.3")
-                        .font(.system(size: 13, weight: .semibold))
-                        .foregroundStyle(Color.accentColor)
-                    Text("ToneTap")
-                        .font(.system(.headline, design: .rounded))
-                }
+            HStack(spacing: 8) {
+                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                    .fill(LinearGradient(colors: [Color(red: 0.04, green: 0.40, blue: 0.90), Color(red: 0.23, green: 0.56, blue: 1.0)], startPoint: .topLeading, endPoint: .bottomTrailing))
+                    .frame(width: 24, height: 24)
+                    .overlay(
+                        Image(systemName: "slider.horizontal.3")
+                            .font(.system(size: 11.5, weight: .bold))
+                            .foregroundStyle(.white)
+                    )
+
+                Text("ToneTap")
+                    .font(.system(size: 13.5, weight: .semibold, design: .rounded))
+                    .foregroundStyle(p.textPrimary)
+
                 Spacer()
-                Text(macOSVersionLabel)
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
+
                 Button(action: {
                     engine.refreshDevices()
                     engine.refreshRunningApps()
                 }) {
                     Image(systemName: "arrow.clockwise")
-                        .font(.system(size: 11))
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(p.textSecondary)
+                        .frame(width: 24, height: 24)
+                        .contentShape(Rectangle())
                 }
-                .buttonStyle(.borderless)
+                .buttonStyle(.plain)
                 .help("Refresh running apps and audio devices")
+
+                Button(action: {
+                    themeOverride = isDark ? "light" : "dark"
+                }) {
+                    Image(systemName: isDark ? "sun.max" : "moon")
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(p.textSecondary)
+                        .frame(width: 24, height: 24)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .help(isDark ? "Switch to light mode" : "Switch to dark mode")
             }
             .padding(.horizontal, 14)
             .padding(.vertical, 10)
 
-            Divider()
+            Rectangle().fill(p.divider).frame(height: 1)
 
-            // Permission / Error Banner
+            // Actionable Error Banner (if CoreAudio permission missing)
             if let error = engine.lastError {
                 VStack(alignment: .leading, spacing: 6) {
                     Text(error)
-                        .font(.caption2)
-                        .foregroundStyle(.orange)
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(p.amber)
                         .fixedSize(horizontal: false, vertical: true)
-                    Button("Open System Audio Privacy Settings") {
+                    Button("Open Audio Privacy Settings") {
                         if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_AudioCapture") {
                             NSWorkspace.shared.open(url)
                         }
                     }
-                    .controlSize(.mini)
+                    .font(.system(size: 10.5, weight: .medium))
+                    .foregroundStyle(p.accent)
+                    .buttonStyle(.plain)
                 }
                 .padding(.horizontal, 14)
                 .padding(.vertical, 8)
-                .background(Color.orange.opacity(0.08))
-                Divider()
+                .background(p.amberSoft)
+                Rectangle().fill(p.divider).frame(height: 1)
             }
 
-            // System Output + Global Balance
+            // System Output & Global Balance
             if let defaultDev = engine.defaultOutputDevice {
-                VStack(alignment: .leading, spacing: 8) {
+                VStack(alignment: .leading, spacing: 7) {
                     HStack {
-                        Text("SYSTEM OUTPUT")
-                            .font(.system(size: 10, weight: .semibold))
-                            .foregroundStyle(.secondary)
+                        Text("System Output")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(p.textSecondary)
                         Spacer()
-                        Text(engine.masterMuted ? "Muted" : "\\(Int(engine.masterVolume * 100))%")
-                            .font(.system(.caption, design: .monospaced))
-                            .foregroundStyle(.secondary)
-                    }
-
-                    Picker("Output Device", selection: Binding(
-                        get: { defaultDev.uid },
-                        set: { uid in
-                            if let dev = engine.outputDevices.first(where: { $0.uid == uid }) {
-                                engine.setDefaultOutputDevice(dev)
+                        Button(action: {
+                            withAnimation(.easeInOut(duration: 0.14)) {
+                                showSystemDetails.toggle()
                             }
+                        }) {
+                            HStack(spacing: 2) {
+                                Text(showSystemDetails ? "Less" : "Input & FX")
+                                    .font(.system(size: 10.5, weight: .medium))
+                                Image(systemName: showSystemDetails ? "chevron.down" : "chevron.right")
+                                    .font(.system(size: 9, weight: .semibold))
+                            }
+                            .foregroundStyle(p.textSecondary)
                         }
-                    )) {
-                        ForEach(engine.outputDevices) { dev in
-                            Text("\\(dev.name) (\\(dev.hasHardwareVolume ? "Hardware" : "Software Vol"))")
-                                .tag(dev.uid)
-                        }
-                    }
-                    .labelsHidden()
-                    .controlSize(.small)
-
-                    HStack {
-                        Text("\\(engine.softwareVolumeActive ? "Software volume active" : "Hardware volume") · \\(Int(defaultDev.sampleRate / 1000)) kHz")
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
-                        Spacer()
-                        Toggle("Software Vol", isOn: Binding(
-                            get: { engine.isSoftwareVolumeForced(for: defaultDev) },
-                            set: { engine.setForceSoftwareVolume($0, for: defaultDev) }
-                        ))
-                        .toggleStyle(.checkbox)
-                        .controlSize(.mini)
-                        .font(.caption2)
+                        .buttonStyle(.plain)
                     }
 
+                    // Output Device Row
+                    HStack(spacing: 6) {
+                        Image(systemName: "headphones")
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(p.textSecondary)
+                        Menu {
+                            ForEach(engine.outputDevices) { dev in
+                                Button {
+                                    engine.setDefaultOutputDevice(dev)
+                                } label: {
+                                    HStack {
+                                        Text("\\(dev.name) (\\(dev.hasHardwareVolume ? "Hardware" : "Software Vol"))")
+                                        if dev.uid == defaultDev.uid {
+                                            Image(systemName: "checkmark")
+                                        }
+                                    }
+                                }
+                            }
+                        } label: {
+                            HStack(spacing: 4) {
+                                Text(defaultDev.name)
+                                    .font(.system(size: 12, weight: .medium))
+                                    .foregroundStyle(p.textPrimary)
+                                    .lineLimit(1)
+                                Spacer(minLength: 4)
+                                Image(systemName: "chevron.down")
+                                    .font(.system(size: 9, weight: .semibold))
+                                    .foregroundStyle(p.textSecondary)
+                            }
+                            .contentShape(Rectangle())
+                        }
+                        .menuStyle(.borderlessButton)
+                        .menuIndicator(.hidden)
+
+                        Text(engine.masterMuted ? "Muted" : "\\(Int((engine.masterVolume * 100).rounded()))%")
+                            .font(.system(size: 11, design: .monospaced))
+                            .foregroundStyle(p.textSecondary)
+                            .monospacedDigit()
+                            .frame(minWidth: 36, alignment: .trailing)
+                    }
+
+                    // Metadata subtitle
+                    Text("\\(engine.softwareVolumeActive ? "Software volume active" : "Hardware volume") · \\(formatSampleRate(defaultDev.sampleRate))")
+                        .font(.system(size: 10))
+                        .foregroundStyle(p.textSecondary)
+                        .padding(.leading, 18)
+
+                    // Master Volume Slider
                     HStack(spacing: 8) {
                         Button(action: { engine.toggleMasterMute() }) {
                             Image(systemName: engine.masterMuted ? "speaker.slash.fill" : "speaker.wave.2.fill")
-                                .frame(width: 18)
-                                .foregroundStyle(engine.masterMuted ? .red : .secondary)
+                                .font(.system(size: 11))
+                                .foregroundStyle(engine.masterMuted ? .red : p.textSecondary)
+                                .frame(width: 20, height: 20)
+                                .background(engine.masterMuted ? Color.red.opacity(0.15) : Color.clear, in: RoundedRectangle(cornerRadius: 4))
                         }
-                        .buttonStyle(.borderless)
-                        Slider(
+                        .buttonStyle(.plain)
+
+                        SlimFaderSlider(
                             value: Binding(
                                 get: { Double(engine.masterVolume) },
                                 set: { engine.setMasterVolume(Float($0)) }
                             ),
-                            in: 0...1.0
+                            range: 0...1.0,
+                            muted: engine.masterMuted,
+                            palette: p
                         )
                     }
 
-                    // Global L/R Balance
+                    // Global L/R Balance Slider
                     VStack(spacing: 2) {
                         HStack {
                             Text("Global Balance")
-                                .font(.caption2)
-                                .foregroundStyle(.secondary)
+                                .font(.system(size: 10.5))
+                                .foregroundStyle(p.textSecondary)
                             Spacer()
                             Button(balanceLabel(engine.masterBalance)) {
                                 engine.setMasterBalance(0)
                             }
-                            .buttonStyle(.borderless)
-                            .font(.system(size: 10, design: .monospaced))
-                            .foregroundStyle(abs(engine.masterBalance) >= 0.02 ? Color.accentColor : .secondary)
+                            .buttonStyle(.plain)
+                            .font(.system(size: 10.5, weight: abs(engine.masterBalance) >= 0.02 ? .medium : .regular, design: .monospaced))
+                            .foregroundStyle(abs(engine.masterBalance) >= 0.02 ? p.accent : p.textSecondary)
+                            .help("Click to center balance")
                         }
-                        HStack(spacing: 6) {
-                            Text("L").font(.system(size: 9, design: .monospaced)).foregroundStyle(.secondary)
-                            Slider(
+                        HStack(spacing: 8) {
+                            Text("L")
+                                .font(.system(size: 9.5, design: .monospaced))
+                                .foregroundStyle(p.textSecondary)
+                                .frame(width: 10)
+                            SlimBalanceSlider(
                                 value: Binding(
                                     get: { Double(engine.masterBalance) },
                                     set: { engine.setMasterBalance(Float($0)) }
                                 ),
-                                in: -1.0...1.0
+                                palette: p
                             )
-                            Text("R").font(.system(size: 9, design: .monospaced)).foregroundStyle(.secondary)
+                            Text("R")
+                                .font(.system(size: 9.5, design: .monospaced))
+                                .foregroundStyle(p.textSecondary)
+                                .frame(width: 10)
+                        }
+                    }
+                    .padding(.top, 2)
+
+                    // Progressive Disclosure: Input & FX
+                    if showSystemDetails, let inDev = engine.defaultInputDevice {
+                        Rectangle().fill(p.divider).frame(height: 1).padding(.vertical, 2)
+                        VStack(alignment: .leading, spacing: 5) {
+                            HStack(spacing: 6) {
+                                Image(systemName: "mic")
+                                    .font(.system(size: 11))
+                                    .foregroundStyle(p.textSecondary)
+                                Menu {
+                                    ForEach(engine.inputDevices) { dev in
+                                        Button {
+                                            engine.setDefaultInputDevice(dev)
+                                        } label: {
+                                            HStack {
+                                                Text(dev.name)
+                                                if dev.uid == inDev.uid { Image(systemName: "checkmark") }
+                                            }
+                                        }
+                                    }
+                                } label: {
+                                    HStack(spacing: 4) {
+                                        Text(inDev.name)
+                                            .font(.system(size: 11.5, weight: .medium))
+                                            .foregroundStyle(p.textPrimary)
+                                            .lineLimit(1)
+                                        Spacer(minLength: 4)
+                                        Image(systemName: "chevron.down")
+                                            .font(.system(size: 8.5, weight: .semibold))
+                                            .foregroundStyle(p.textSecondary)
+                                    }
+                                }
+                                .menuStyle(.borderlessButton)
+                                .menuIndicator(.hidden)
+                                Text(engine.inputMuted ? "Muted" : "\\(Int((engine.inputVolume * 100).rounded()))%")
+                                    .font(.system(size: 10.5, design: .monospaced))
+                                    .foregroundStyle(p.textSecondary)
+                            }
+                            HStack(spacing: 8) {
+                                Button(action: { engine.toggleInputMute() }) {
+                                    Image(systemName: engine.inputMuted ? "mic.slash.fill" : "mic.fill")
+                                        .font(.system(size: 10.5))
+                                        .foregroundStyle(engine.inputMuted ? .red : p.textSecondary)
+                                        .frame(width: 20, height: 20)
+                                }
+                                .buttonStyle(.plain)
+                                SlimFaderSlider(
+                                    value: Binding(
+                                        get: { Double(engine.inputVolume) },
+                                        set: { engine.setInputVolume(Float($0)) }
+                                    ),
+                                    range: 0...1.0,
+                                    muted: engine.inputMuted,
+                                    palette: p
+                                )
+                            }
                         }
                     }
                 }
                 .padding(.horizontal, 14)
-                .padding(.vertical, 10)
+                .padding(.vertical, 11)
 
-                Divider()
+                Rectangle().fill(p.divider).frame(height: 1)
             }
 
-            // Running Applications Header
-            HStack {
-                Text("APPLICATIONS (\\(engine.displayedApps.count))")
-                    .font(.system(size: 10, weight: .semibold))
-                    .foregroundStyle(.secondary)
-                Spacer()
-                Toggle("Playing only", isOn: $engine.showOnlyPlayingApps)
-                    .toggleStyle(.checkbox)
-                    .controlSize(.mini)
-                    .font(.caption2)
-            }
-            .padding(.horizontal, 14)
-            .padding(.top, 10)
-            .padding(.bottom, 6)
-
-            // Live Running Apps List
-            ScrollView {
-                VStack(alignment: .leading, spacing: 6) {
-                    if engine.displayedApps.isEmpty {
-                        Text(engine.showOnlyPlayingApps ? "No applications are currently outputting audio." : "No running applications detected.")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                            .frame(maxWidth: .infinity, alignment: .center)
-                            .padding(.vertical, 24)
-                    } else {
-                        ForEach(engine.displayedApps) { app in
-                            appRow(app)
-                        }
+            // Applications List
+            VStack(alignment: .leading, spacing: 6) {
+                HStack {
+                    Text("Applications")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(p.textSecondary)
+                    Spacer()
+                    Button(action: { engine.showOnlyPlayingApps.toggle() }) {
+                        Text(engine.showOnlyPlayingApps ? "Playing only" : "All running")
+                            .font(.system(size: 10, weight: .medium))
+                            .foregroundStyle(engine.showOnlyPlayingApps ? p.accent : p.textSecondary)
                     }
+                    .buttonStyle(.plain)
                 }
-                .padding(.horizontal, 10)
-                .padding(.bottom, 10)
-            }
-            .frame(maxHeight: 400)
+                .padding(.horizontal, 14)
+                .padding(.top, 10)
 
-            Divider()
+                let allApps = engine.displayedApps
+                let visibleApps = showAllApps ? allApps : Array(allApps.prefix(4))
+                let hiddenCount = max(0, allApps.count - 4)
 
-            // Footer
-            HStack {
-                Text(engine.activeTapCount == 0 ? "Pass-through" : "\\(engine.activeTapCount) active \\(engine.activeTapCount == 1 ? "tap" : "taps")")
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-                Spacer()
-                Button("Quit") {
-                    engine.shutdownAllTaps()
-                    NSApp.terminate(nil)
+                if allApps.isEmpty {
+                    Text(engine.showOnlyPlayingApps ? "No apps currently outputting audio." : "No running applications detected.")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(p.textSecondary)
+                        .frame(maxWidth: .infinity, alignment: .center)
+                        .padding(.vertical, 22)
+                } else {
+                    ScrollView {
+                        VStack(spacing: 4) {
+                            ForEach(visibleApps) { app in
+                                compactAppRow(app)
+                            }
+                        }
+                        .padding(.horizontal, 8)
+                    }
+                    .frame(maxHeight: showAllApps ? 400 : 340)
                 }
-                .buttonStyle(.borderless)
-                .font(.caption2)
-                .foregroundStyle(.secondary)
+
+                if hiddenCount > 0 {
+                    Button(action: {
+                        withAnimation(.easeInOut(duration: 0.14)) { showAllApps.toggle() }
+                    }) {
+                        Text(showAllApps ? "Show fewer apps" : "Show \\(hiddenCount) more \\(hiddenCount == 1 ? "app" : "apps")")
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(p.textSecondary)
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 5)
+                    }
+                    .buttonStyle(.plain)
+                }
             }
-            .padding(.horizontal, 14)
-            .padding(.vertical, 8)
+            .padding(.bottom, 8)
+
+            Rectangle().fill(p.divider).frame(height: 1)
+
+            // Minimal 2-Button Footer (Matches Web Preview)
+            HStack(spacing: 6) {
+                footerButton(
+                    icon: "cable.connector",
+                    title: "Interfaces",
+                    active: drawer == .interfaces
+                ) {
+                    drawer = drawer == .interfaces ? .none : .interfaces
+                }
+
+                footerButton(
+                    icon: "slider.horizontal.below.rectangle",
+                    title: "System",
+                    active: drawer == .system
+                ) {
+                    drawer = drawer == .system ? .none : .system
+                }
+            }
+            .padding(8)
         }
+        .background(
+            ZStack {
+                VisualEffectGlass(material: .popover, blendingMode: .withinWindow)
+                p.glassFill
+            }
+        )
+        .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .strokeBorder(p.border, lineWidth: 1)
+        )
+        .shadow(color: Color.black.opacity(isDark ? 0.55 : 0.22), radius: 24, x: 0, y: 12)
+    }
+
+    private func footerButton(icon: String, title: String, active: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack(spacing: 6) {
+                Image(systemName: icon)
+                    .font(.system(size: 11, weight: .medium))
+                Text(title)
+                    .font(.system(size: 11.5, weight: .medium))
+            }
+            .foregroundStyle(active ? Color.white : p.textSecondary)
+            .frame(maxWidth: .infinity)
+            .frame(height: 30)
+            .background(active ? p.accent : Color.clear, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
     }
 
     @ViewBuilder
-    private func appRow(_ app: RunningAudioApp) -> some View {
+    private func compactAppRow(_ app: RunningAudioApp) -> some View {
         let s = engine.settings(for: app.bundleID)
-        let isExpanded = expandedBundleID == app.bundleID
+        let isSelected: Bool = {
+            if case .app(let id) = drawer { return id == app.bundleID }
+            return false
+        }()
         let maxGain: Double = s.overdriveEnabled ? 4.0 : 2.0
+        let level = engine.appLevels[app.bundleID] ?? 0
+        let isOverdrive = s.volume > 1.01 && !s.muted
 
-        VStack(alignment: .leading, spacing: 6) {
+        VStack(alignment: .leading, spacing: 5) {
             HStack(spacing: 8) {
                 Button(action: {
-                    withAnimation(.easeInOut(duration: 0.16)) {
-                        expandedBundleID = isExpanded ? nil : app.bundleID
-                        presetError = nil
-                    }
+                    drawer = isSelected ? .none : .app(app.bundleID)
+                    presetError = nil
                 }) {
-                    HStack(spacing: 8) {
+                    HStack(spacing: 9) {
                         if let icon = app.icon {
                             Image(nsImage: icon)
                                 .resizable()
                                 .aspectRatio(contentMode: .fit)
-                                .frame(width: 24, height: 24)
+                                .frame(width: 28, height: 28)
+                                .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
                         } else {
-                            Image(systemName: "app.fill")
-                                .frame(width: 24, height: 24)
-                                .foregroundStyle(.secondary)
+                            RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                .fill(p.controlBg)
+                                .frame(width: 28, height: 28)
+                                .overlay(Image(systemName: "app.fill").font(.system(size: 13)).foregroundStyle(p.textSecondary))
                         }
-                        VStack(alignment: .leading, spacing: 1) {
-                            HStack(spacing: 5) {
+
+                        VStack(alignment: .leading, spacing: 3) {
+                            HStack(spacing: 4) {
                                 Text(app.displayName)
-                                    .font(.subheadline.weight(.medium))
+                                    .font(.system(size: 12.5, weight: .medium))
+                                    .foregroundStyle(isSelected ? p.accent : p.textPrimary)
                                     .lineLimit(1)
-                                if app.isPlayingAudio {
-                                    Circle()
-                                        .fill(Color.green)
-                                        .frame(width: 6, height: 6)
+                                if isSelected {
+                                    Image(systemName: "chevron.right")
+                                        .font(.system(size: 9, weight: .bold))
+                                        .foregroundStyle(p.accent)
                                 }
                             }
-                            Text("\\(engine.deviceDisplayName(for: s.preferredOutputUID)) · \\(s.eqEnabled ? engine.presetDisplayName(for: s.eqPresetID) : "EQ off")")
-                                .font(.caption2)
-                                .foregroundStyle(.secondary)
-                                .lineLimit(1)
+                            SegmentedLevelMeter(level: Double(level), muted: s.muted, palette: p)
                         }
                     }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+
+                Spacer(minLength: 4)
+
+                Text(s.muted ? "Muted" : "\\(Int((s.volume * 100).rounded()))%")
+                    .font(.system(size: 11, weight: isOverdrive ? .semibold : .regular, design: .monospaced))
+                    .foregroundStyle(isOverdrive ? p.amber : p.textSecondary)
+                    .monospacedDigit()
+
+                Button(action: { engine.toggleMute(for: app) }) {
+                    Image(systemName: s.muted ? "speaker.slash.fill" : "speaker.wave.2.fill")
+                        .font(.system(size: 11))
+                        .foregroundStyle(s.muted ? .red : p.textSecondary)
+                        .frame(width: 20, height: 20)
+                }
+                .buttonStyle(.plain)
+            }
+
+            SlimFaderSlider(
+                value: Binding(
+                    get: { Double(s.volume) },
+                    set: { engine.updateVolume(for: app, gain: Float($0)) }
+                ),
+                range: 0...maxGain,
+                muted: s.muted,
+                unityMark: 1.0,
+                palette: p
+            )
+
+            Text("\\(engine.deviceDisplayName(for: s.preferredOutputUID)) · \\(s.eqEnabled ? engine.presetDisplayName(for: s.eqPresetID) : "EQ off")")
+                .font(.system(size: 10))
+                .foregroundStyle(p.textSecondary)
+                .lineLimit(1)
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 8)
+        .background(
+            RoundedRectangle(cornerRadius: 11, style: .continuous)
+                .fill(isSelected ? p.accentSoft : Color.clear)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 11, style: .continuous)
+                .strokeBorder(isSelected ? p.accent : Color.clear, lineWidth: 1)
+        )
+    }
+
+    // MARK: Attached Left Side Panel
+
+    @ViewBuilder
+    private var attachedSidePanel: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            switch drawer {
+            case .app(let bundleID):
+                if let app = engine.runningApps.first(where: { $0.bundleID == bundleID }) {
+                    perAppPanel(app)
+                }
+            case .interfaces:
+                interfacesPanel
+            case .system:
+                systemPanel
+            case .none:
+                EmptyView()
+            }
+        }
+        .background(
+            ZStack {
+                VisualEffectGlass(material: .popover, blendingMode: .withinWindow)
+                p.glassFill
+            }
+        )
+        .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .strokeBorder(p.border, lineWidth: 1)
+        )
+        .shadow(color: Color.black.opacity(isDark ? 0.55 : 0.22), radius: 24, x: 0, y: 12)
+    }
+
+    // MARK: Unified Per-App Routing & 10-Band EQ Panel
+
+    @ViewBuilder
+    private func perAppPanel(_ app: RunningAudioApp) -> some View {
+        let s = engine.settings(for: app.bundleID)
+
+        // Header
+        HStack(spacing: 10) {
+            if let icon = app.icon {
+                Image(nsImage: icon)
+                    .resizable()
+                    .aspectRatio(contentMode: .fit)
+                    .frame(width: 26, height: 26)
+                    .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+            }
+            VStack(alignment: .leading, spacing: 1) {
+                Text(app.displayName)
+                    .font(.system(size: 13.5, weight: .semibold, design: .rounded))
+                    .foregroundStyle(p.textPrimary)
+                    .lineLimit(1)
+                Text("Routing & 10-band equalizer")
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(p.textSecondary)
+            }
+            Spacer()
+            Button(action: { drawer = .none }) {
+                Image(systemName: "xmark")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(p.textSecondary)
+                    .frame(width: 24, height: 24)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
+
+        Rectangle().fill(p.divider).frame(height: 1)
+
+        // Routing Section
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text("Routing")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(p.textSecondary)
+                Spacer()
+                Button(action: {
+                    engine.updateSettings(for: app.bundleID) { $0.pinned.toggle() }
+                    engine.refreshRunningApps()
+                }) {
+                    Image(systemName: s.pinned ? "pin.fill" : "pin")
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(s.pinned ? p.accent : p.textSecondary)
+                        .frame(width: 24, height: 22)
+                        .background(s.pinned ? p.accentSoft : Color.clear, in: RoundedRectangle(cornerRadius: 6))
+                }
+                .buttonStyle(.plain)
+                .help("Pin app to top of list")
+            }
+
+            // Streamlined Output Routing Dropdown
+            let selectedLabel: String = {
+                if s.preferredOutputUID == "default" {
+                    return "System Default (\\(engine.defaultOutputDevice?.name ?? "Default"))"
+                }
+                if let dev = engine.outputDevices.first(where: { $0.uid == s.preferredOutputUID }) {
+                    return "\\(dev.name) · \\(dev.transport) (\\(dev.hasHardwareVolume ? "Hardware" : "Software Vol"))"
+                }
+                return "Disconnected Device"
+            }()
+
+            Menu {
+                Button {
+                    engine.routeApp(app, toDeviceUID: "default")
+                } label: {
+                    HStack {
+                        Text("System Default (\\(engine.defaultOutputDevice?.name ?? "Default"))")
+                        if s.preferredOutputUID == "default" { Image(systemName: "checkmark") }
+                    }
+                }
+                Divider()
+                ForEach(engine.outputDevices) { dev in
+                    Button {
+                        engine.routeApp(app, toDeviceUID: dev.uid)
+                    } label: {
+                        HStack {
+                            Text("\\(dev.name) · \\(dev.transport) (\\(dev.hasHardwareVolume ? "Hardware" : "Software Vol"))")
+                            if s.preferredOutputUID == dev.uid { Image(systemName: "checkmark") }
+                        }
+                    }
+                }
+            } label: {
+                HStack {
+                    Text(selectedLabel)
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(p.textPrimary)
+                        .lineLimit(1)
+                    Spacer()
+                    Image(systemName: "chevron.down")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(p.textSecondary)
+                }
+                .padding(.horizontal, 11)
+                .frame(height: 34)
+                .background(p.controlBg, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(p.border, lineWidth: 1))
+            }
+            .menuStyle(.borderlessButton)
+            .menuIndicator(.hidden)
+
+            // Quick Per-App Toggles
+            HStack(spacing: 6) {
+                Button(action: {
+                    engine.updateSettings(for: app.bundleID) {
+                        $0.overdriveEnabled.toggle()
+                        if !$0.overdriveEnabled && $0.volume > 2.0 { $0.volume = 2.0 }
+                    }
+                }) {
+                    Text(s.overdriveEnabled ? "Overdrive 400%" : "Overdrive Off")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(s.overdriveEnabled ? p.amber : p.textSecondary)
+                        .padding(.horizontal, 9)
+                        .frame(height: 24)
+                        .background(s.overdriveEnabled ? p.amberSoft : p.controlBg, in: RoundedRectangle(cornerRadius: 6))
+                }
+                .buttonStyle(.plain)
+
+                Button(action: {
+                    engine.updateSettings(for: app.bundleID) { $0.magicBoost.toggle() }
+                }) {
+                    Text("Magic Boost")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(s.magicBoost ? p.accent : p.textSecondary)
+                        .padding(.horizontal, 9)
+                        .frame(height: 24)
+                        .background(s.magicBoost ? p.accentSoft : p.controlBg, in: RoundedRectangle(cornerRadius: 6))
                 }
                 .buttonStyle(.plain)
 
                 Spacer()
 
-                Text(s.muted ? "Muted" : "\\(Int(s.volume * 100))%")
-                    .font(.system(.caption2, design: .monospaced))
-                    .foregroundStyle(s.volume > 1.0 && !s.muted ? .orange : .secondary)
-
-                Button(action: { engine.toggleMute(for: app) }) {
-                    Image(systemName: s.muted ? "speaker.slash.fill" : "speaker.wave.2.fill")
-                        .font(.system(size: 11))
-                        .foregroundStyle(s.muted ? .red : .secondary)
-                }
-                .buttonStyle(.borderless)
-            }
-
-            Slider(
-                value: Binding(
-                    get: { Double(s.volume) },
-                    set: { engine.updateVolume(for: app, gain: Float($0)) }
-                ),
-                in: 0...maxGain
-            )
-            .controlSize(.small)
-
-            // Expandable Per-App Routing + 10-Band EQ Drawer
-            if isExpanded {
-                VStack(alignment: .leading, spacing: 8) {
-                    Divider()
-
-                    // Routing Dropdown
-                    HStack {
-                        Text("Route")
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
-                            .frame(width: 44, alignment: .leading)
-                        Picker("Route", selection: Binding(
-                            get: { s.preferredOutputUID },
-                            set: { engine.routeApp(app, toDeviceUID: $0) }
-                        )) {
-                            Text("System Default").tag("default")
-                            ForEach(engine.outputDevices) { dev in
-                                Text("\\(dev.name) (\\(dev.hasHardwareVolume ? "Hardware" : "Software Vol"))")
-                                    .tag(dev.uid)
-                            }
-                        }
-                        .labelsHidden()
-                        .controlSize(.small)
-                    }
-
-                    // EQ Preset Dropdown
-                    HStack {
-                        Text("Preset")
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
-                            .frame(width: 44, alignment: .leading)
-                        Picker("Preset", selection: Binding(
-                            get: {
-                                engine.allPresets.contains(where: { $0.id == s.eqPresetID }) ? s.eqPresetID : "__custom__"
-                            },
-                            set: { id in
-                                if let preset = engine.allPresets.first(where: { $0.id == id }) {
-                                    engine.applyPreset(preset, to: app)
-                                }
-                            }
-                        )) {
-                            if !engine.allPresets.contains(where: { $0.id == s.eqPresetID }) {
-                                Text("Custom (Modified)").tag("__custom__")
-                            }
-                            ForEach(engine.allPresets) { preset in
-                                Text(preset.isCustom ? "★ \\(preset.name)" : preset.name)
-                                    .tag(preset.id)
-                            }
-                        }
-                        .labelsHidden()
-                        .controlSize(.small)
-
-                        if engine.customPresets.contains(where: { $0.id == s.eqPresetID }) {
-                            Button(action: { engine.deleteCustomPreset(id: s.eqPresetID) }) {
-                                Image(systemName: "trash")
-                                    .font(.caption2)
-                                    .foregroundStyle(.red)
-                            }
-                            .buttonStyle(.borderless)
-                        }
-                    }
-
-                    // Quick Signal Controls
-                    HStack {
-                        Toggle("Overdrive 400%", isOn: Binding(
-                            get: { s.overdriveEnabled },
-                            set: { enabled in
-                                engine.updateSettings(for: app.bundleID) {
-                                    $0.overdriveEnabled = enabled
-                                    if !enabled && $0.volume > 2.0 { $0.volume = 2.0 }
-                                }
-                            }
-                        ))
-                        .toggleStyle(.checkbox)
-                        .controlSize(.mini)
-                        .font(.caption2)
-
-                        Spacer()
-
-                        Button("Flat") { engine.resetAppEQ(app) }
-                            .controlSize(.mini)
-                        Toggle("EQ", isOn: Binding(
-                            get: { s.eqEnabled },
-                            set: { on in engine.updateSettings(for: app.bundleID) { $0.eqEnabled = on } }
-                        ))
-                        .toggleStyle(.switch)
-                        .controlSize(.mini)
-                        .font(.caption2)
-                    }
-
-                    // 10-Band EQ Sliders
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(alignment: .bottom, spacing: 6) {
-                            ForEach(0..<10, id: \\.self) { idx in
-                                VStack(spacing: 2) {
-                                    Text(bandLabel(idx < s.bandsDB.count ? s.bandsDB[idx] : 0))
-                                        .font(.system(size: 8, design: .monospaced))
-                                        .foregroundStyle(.secondary)
-                                    Slider(
-                                        value: Binding(
-                                            get: { Double(idx < s.bandsDB.count ? s.bandsDB[idx] : 0) },
-                                            set: { val in
-                                                engine.updateSettings(for: app.bundleID) {
-                                                    if $0.bandsDB.count < 10 { $0.bandsDB = Array(repeating: 0, count: 10) }
-                                                    $0.bandsDB[idx] = Float(val)
-                                                    $0.eqPresetID = "custom-modified"
-                                                }
-                                            }
-                                        ),
-                                        in: -12.0...12.0
-                                    )
-                                    .rotationEffect(.degrees(-90))
-                                    .frame(width: 60, height: 22)
-                                    .padding(.vertical, 20)
-                                    Text(freqLabel(EQProcessor.frequencies[idx]))
-                                        .font(.system(size: 8, design: .monospaced))
-                                        .foregroundStyle(.secondary)
-                                }
-                                .frame(width: 26)
-                            }
-                        }
-                        .padding(.horizontal, 2)
-                    }
-
-                    // HPF & App Pan
-                    HStack(spacing: 12) {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("HPF: \\(s.highPassHz <= 20.5 ? "Off" : "\\(Int(s.highPassHz)) Hz")")
-                                .font(.caption2)
-                                .foregroundStyle(.secondary)
-                            Slider(
-                                value: Binding(
-                                    get: { Double(s.highPassHz) },
-                                    set: { val in engine.updateSettings(for: app.bundleID) { $0.highPassHz = Float(val) } }
-                                ),
-                                in: 20...240
-                            )
-                            .controlSize(.mini)
-                        }
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("Pan: \\(balanceLabel(s.stereoPan))")
-                                .font(.caption2)
-                                .foregroundStyle(.secondary)
-                            Slider(
-                                value: Binding(
-                                    get: { Double(s.stereoPan) },
-                                    set: { val in engine.updateSettings(for: app.bundleID) { $0.stereoPan = Float(val) } }
-                                ),
-                                in: -1.0...1.0
-                            )
-                            .controlSize(.mini)
-                        }
-                    }
-
-                    // Save Custom Preset
-                    HStack(spacing: 6) {
-                        TextField("Save curve as preset...", text: $newPresetName)
-                            .textFieldStyle(.roundedBorder)
-                            .controlSize(.small)
-                        Button("Save") {
-                            if let err = engine.saveCustomPreset(name: newPresetName, from: app) {
-                                presetError = err
-                            } else {
-                                newPresetName = ""
-                                presetError = nil
-                            }
-                        }
-                        .controlSize(.small)
-                    }
-                    if let presetError {
-                        Text(presetError)
-                            .font(.caption2)
-                            .foregroundStyle(.red)
-                    }
-                }
-                .padding(.top, 4)
+                Text(s.muted ? "Muted (\\(Int((s.volume * 100).rounded()))%)" : "\\(Int((s.volume * 100).rounded()))% · \\(formatDbLabel(Double(s.volume)))")
+                    .font(.system(size: 10.5, design: .monospaced))
+                    .foregroundStyle(p.textSecondary)
+                    .monospacedDigit()
             }
         }
-        .padding(8)
-        .background(
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .fill(isExpanded ? Color.primary.opacity(0.06) : Color.primary.opacity(0.03))
-        )
+        .padding(.horizontal, 14)
+        .padding(.vertical, 11)
+
+        Rectangle().fill(p.divider).frame(height: 1)
+
+        // 10-Band Equalizer Section
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text("10-Band Equalizer")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(p.textSecondary)
+                Spacer()
+                Button(action: { engine.resetAppEQ(app) }) {
+                    HStack(spacing: 4) {
+                        Image(systemName: "arrow.counterclockwise")
+                            .font(.system(size: 9.5, weight: .semibold))
+                        Text("Flat")
+                            .font(.system(size: 11, weight: .medium))
+                    }
+                    .foregroundStyle(p.textPrimary)
+                    .padding(.horizontal, 8)
+                    .frame(height: 24)
+                    .background(Color.clear, in: RoundedRectangle(cornerRadius: 6))
+                    .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(p.border, lineWidth: 1))
+                }
+                .buttonStyle(.plain)
+
+                Button(action: {
+                    engine.updateSettings(for: app.bundleID) { $0.eqEnabled.toggle() }
+                }) {
+                    Text(s.eqEnabled ? "EQ On" : "Bypass")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(s.eqEnabled ? Color.white : p.textPrimary)
+                        .padding(.horizontal, 10)
+                        .frame(height: 24)
+                        .background(s.eqEnabled ? p.accent : p.controlHover, in: RoundedRectangle(cornerRadius: 6))
+                }
+                .buttonStyle(.plain)
+            }
+
+            // Interactive Frequency Response Curve Canvas
+            EqCurveCanvas(
+                bands: s.bandsDB,
+                preampDB: s.preampDB,
+                enabled: s.eqEnabled,
+                highPassHz: s.highPassHz,
+                palette: p,
+                onBandChange: { idx, db in
+                    engine.updateSettings(for: app.bundleID) {
+                        if $0.bandsDB.count < 10 { $0.bandsDB = Array(repeating: 0, count: 10) }
+                        $0.bandsDB[idx] = db
+                        $0.eqPresetID = "custom-modified"
+                    }
+                }
+            )
+            .frame(height: 112)
+            .padding(8)
+            .background(p.recessedBg, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 11, style: .continuous).strokeBorder(p.subtleBorder, lineWidth: 1))
+
+            // 11 Vertical EQ Sliders (Preamp + 10 bands)
+            HStack(alignment: .center, spacing: 2) {
+                VerticalEqFader(
+                    label: "Pre",
+                    value: Binding(
+                        get: { Double(s.preampDB) },
+                        set: { val in
+                            engine.updateSettings(for: app.bundleID) {
+                                $0.preampDB = Float(val)
+                                $0.eqPresetID = "custom-modified"
+                            }
+                        }
+                    ),
+                    accentValue: false,
+                    palette: p
+                )
+
+                Rectangle()
+                    .fill(p.divider)
+                    .frame(width: 1, height: 112)
+                    .padding(.horizontal, 3)
+
+                ForEach(0..<10, id: \\.self) { idx in
+                    let val = idx < s.bandsDB.count ? s.bandsDB[idx] : 0
+                    VerticalEqFader(
+                        label: freqLabel(EQProcessor.frequencies[idx]),
+                        value: Binding(
+                            get: { Double(val) },
+                            set: { nextVal in
+                                engine.updateSettings(for: app.bundleID) {
+                                    if $0.bandsDB.count < 10 { $0.bandsDB = Array(repeating: 0, count: 10) }
+                                    $0.bandsDB[idx] = Float(nextVal)
+                                    $0.eqPresetID = "custom-modified"
+                                }
+                            }
+                        ),
+                        accentValue: abs(val) > 0.1,
+                        palette: p
+                    )
+                }
+            }
+
+            Rectangle().fill(p.divider).frame(height: 1)
+
+            // Streamlined Preset Dropdown + Save Custom
+            VStack(spacing: 8) {
+                HStack(spacing: 8) {
+                    Text("Preset")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(p.textSecondary)
+
+                    let activePresetName: String = {
+                        if let found = engine.allPresets.first(where: { $0.id == s.eqPresetID }) {
+                            return found.name
+                        }
+                        return "Custom (Modified)"
+                    }()
+
+                    Menu {
+                        if !engine.customPresets.isEmpty {
+                            Section("Custom Presets") {
+                                ForEach(engine.customPresets) { preset in
+                                    Button {
+                                        engine.applyPreset(preset, to: app)
+                                    } label: {
+                                        HStack {
+                                            Text(preset.name)
+                                            if s.eqPresetID == preset.id { Image(systemName: "checkmark") }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        Section("Built-in Presets") {
+                            ForEach(engine.builtInPresets) { preset in
+                                Button {
+                                    engine.applyPreset(preset, to: app)
+                                } label: {
+                                    HStack {
+                                        Text(preset.name)
+                                        if s.eqPresetID == preset.id { Image(systemName: "checkmark") }
+                                    }
+                                }
+                            }
+                        }
+                    } label: {
+                        HStack {
+                            Text(activePresetName)
+                                .font(.system(size: 12, weight: .medium))
+                                .foregroundStyle(p.textPrimary)
+                                .lineLimit(1)
+                            Spacer()
+                            Image(systemName: "chevron.down")
+                                .font(.system(size: 10, weight: .semibold))
+                                .foregroundStyle(p.textSecondary)
+                        }
+                        .padding(.horizontal, 10)
+                        .frame(height: 30)
+                        .background(p.controlBg, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                        .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(p.border, lineWidth: 1))
+                    }
+                    .menuStyle(.borderlessButton)
+                    .menuIndicator(.hidden)
+
+                    if engine.customPresets.contains(where: { $0.id == s.eqPresetID }) {
+                        Button(action: { engine.deleteCustomPreset(id: s.eqPresetID) }) {
+                            Image(systemName: "trash")
+                                .font(.system(size: 11.5))
+                                .foregroundStyle(p.textSecondary)
+                                .frame(width: 30, height: 30)
+                                .background(p.controlBg, in: RoundedRectangle(cornerRadius: 8))
+                                .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(p.border, lineWidth: 1))
+                        }
+                        .buttonStyle(.plain)
+                        .help("Delete selected custom preset")
+                    }
+                }
+
+                HStack(spacing: 8) {
+                    TextField("Save curve as preset...", text: $newPresetName)
+                        .textFieldStyle(.plain)
+                        .font(.system(size: 11.5))
+                        .padding(.horizontal, 10)
+                        .frame(height: 28)
+                        .background(Color.clear, in: RoundedRectangle(cornerRadius: 8))
+                        .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(p.border, lineWidth: 1))
+                        .onSubmit { savePreset(for: app) }
+
+                    Button(action: { savePreset(for: app) }) {
+                        HStack(spacing: 4) {
+                            Image(systemName: "square.and.arrow.down")
+                                .font(.system(size: 10.5))
+                            Text("Save")
+                                .font(.system(size: 11.5, weight: .medium))
+                        }
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 12)
+                        .frame(height: 28)
+                        .background(p.accent, in: RoundedRectangle(cornerRadius: 8))
+                    }
+                    .buttonStyle(.plain)
+                }
+
+                if let presetError {
+                    Text(presetError)
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(.red)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+            }
+
+            Rectangle().fill(p.divider).frame(height: 1)
+
+            // High-Pass & App Pan
+            HStack(spacing: 14) {
+                VStack(spacing: 3) {
+                    HStack {
+                        Text("High-Pass")
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(p.textSecondary)
+                        Spacer()
+                        Text(s.highPassHz <= 20.5 ? "Off" : "\\(Int(s.highPassHz)) Hz")
+                            .font(.system(size: 10.5, design: .monospaced))
+                            .foregroundStyle(p.textPrimary)
+                    }
+                    SlimFaderSlider(
+                        value: Binding(
+                            get: { Double(s.highPassHz) },
+                            set: { val in
+                                engine.updateSettings(for: app.bundleID) { $0.highPassHz = Float(val) }
+                            }
+                        ),
+                        range: 20...240,
+                        muted: false,
+                        palette: p
+                    )
+                }
+
+                VStack(spacing: 3) {
+                    HStack {
+                        Text("App Pan")
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(p.textSecondary)
+                        Spacer()
+                        Button(balanceLabel(s.stereoPan)) {
+                            engine.updateSettings(for: app.bundleID) { $0.stereoPan = 0 }
+                        }
+                        .buttonStyle(.plain)
+                        .font(.system(size: 10.5, design: .monospaced))
+                        .foregroundStyle(abs(s.stereoPan) >= 0.02 ? p.accent : p.textPrimary)
+                    }
+                    SlimBalanceSlider(
+                        value: Binding(
+                            get: { Double(s.stereoPan) },
+                            set: { val in
+                                engine.updateSettings(for: app.bundleID) { $0.stereoPan = Float(val) }
+                            }
+                        ),
+                        palette: p
+                    )
+                }
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 11)
+    }
+
+    // MARK: Audio Interfaces Panel
+
+    private var interfacesPanel: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack {
+                Text("Audio Interfaces")
+                    .font(.system(size: 13.5, weight: .semibold, design: .rounded))
+                    .foregroundStyle(p.textPrimary)
+                Spacer()
+                Button(action: { drawer = .none }) {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(p.textSecondary)
+                        .frame(width: 24, height: 24)
+                }
+                .buttonStyle(.plain)
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 10)
+
+            Rectangle().fill(p.divider).frame(height: 1)
+
+            VStack(alignment: .leading, spacing: 12) {
+                Text("External USB interfaces without native macOS volume control (such as the M-Audio AIR 192|4) automatically engage ToneTap's CoreAudio software volume, mute, and L/R balance.")
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(p.textSecondary)
+                    .fixedSize(horizontal: false, vertical: true)
+
+                VStack(spacing: 0) {
+                    ForEach(Array(engine.outputDevices.enumerated()), id: \\.element.id) { idx, dev in
+                        if idx > 0 { Rectangle().fill(p.divider).frame(height: 1) }
+                        let swActive = !dev.hasHardwareVolume || engine.isSoftwareVolumeForced(for: dev)
+                        let routed = engine.countAppsRouted(to: dev)
+                        VStack(alignment: .leading, spacing: 7) {
+                            HStack {
+                                Image(systemName: dev.transport == "USB" ? "cable.connector" : "speaker.wave.2")
+                                    .font(.system(size: 12))
+                                    .foregroundStyle(p.textSecondary)
+                                VStack(alignment: .leading, spacing: 1) {
+                                    Text(dev.name)
+                                        .font(.system(size: 12, weight: .semibold))
+                                        .foregroundStyle(p.textPrimary)
+                                    Text("\\(dev.transport) · \\(dev.outputChannels)ch · \\(routed) \\(routed == 1 ? "app" : "apps")\\(dev.isDefault ? " · Default" : "")")
+                                        .font(.system(size: 10))
+                                        .foregroundStyle(p.textSecondary)
+                                }
+                                Spacer()
+                                Text(formatSampleRate(dev.sampleRate))
+                                    .font(.system(size: 11, design: .monospaced))
+                                    .foregroundStyle(p.textSecondary)
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 4)
+                                    .background(p.controlBg, in: RoundedRectangle(cornerRadius: 6))
+                                    .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(p.subtleBorder, lineWidth: 1))
+                            }
+
+                            HStack {
+                                Toggle(isOn: Binding(
+                                    get: { swActive },
+                                    set: { engine.setForceSoftwareVolume($0, for: dev) }
+                                )) {
+                                    Text(dev.hasHardwareVolume ? "Force software volume override" : "Software volume active (no hardware control)")
+                                        .font(.system(size: 10.5))
+                                        .foregroundStyle(p.textSecondary)
+                                }
+                                .toggleStyle(.checkbox)
+                                .controlSize(.mini)
+                                .disabled(!dev.hasHardwareVolume)
+
+                                Spacer()
+
+                                if !dev.isDefault {
+                                    Button("Set default") {
+                                        engine.setDefaultOutputDevice(dev)
+                                    }
+                                    .buttonStyle(.plain)
+                                    .font(.system(size: 11, weight: .medium))
+                                    .foregroundStyle(p.accent)
+                                }
+                            }
+                        }
+                        .padding(12)
+                    }
+                }
+                .background(p.controlBg, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 11, style: .continuous).strokeBorder(p.subtleBorder, lineWidth: 1))
+            }
+            .padding(14)
+        }
+    }
+
+    // MARK: System & Session Panel
+
+    private var systemPanel: some View {
+        let v = ProcessInfo.processInfo.operatingSystemVersion
+        return VStack(alignment: .leading, spacing: 0) {
+            HStack {
+                Text("System")
+                    .font(.system(size: 13.5, weight: .semibold, design: .rounded))
+                    .foregroundStyle(p.textPrimary)
+                Spacer()
+                Button(action: { drawer = .none }) {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(p.textSecondary)
+                        .frame(width: 24, height: 24)
+                }
+                .buttonStyle(.plain)
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 10)
+
+            Rectangle().fill(p.divider).frame(height: 1)
+
+            VStack(alignment: .leading, spacing: 12) {
+                HStack {
+                    Text("macOS Version")
+                        .font(.system(size: 12))
+                        .foregroundStyle(p.textSecondary)
+                    Spacer()
+                    Text("macOS \\(v.majorVersion).\\(v.minorVersion)")
+                        .font(.system(size: 12, design: .monospaced))
+                        .foregroundStyle(p.textPrimary)
+                }
+
+                HStack {
+                    Text("Active Process Taps")
+                        .font(.system(size: 12))
+                        .foregroundStyle(p.textSecondary)
+                    Spacer()
+                    Text("\\(engine.activeTapCount)")
+                        .font(.system(size: 12, design: .monospaced))
+                        .foregroundStyle(p.textPrimary)
+                }
+
+                HStack {
+                    Text("Appearance")
+                        .font(.system(size: 12))
+                        .foregroundStyle(p.textSecondary)
+                    Spacer()
+                    Picker("Theme", selection: $themeOverride) {
+                        Text("Dark").tag("dark")
+                        Text("Light").tag("light")
+                        Text("System").tag("system")
+                    }
+                    .pickerStyle(.segmented)
+                    .controlSize(.small)
+                    .frame(width: 180)
+                }
+
+                Rectangle().fill(p.divider).frame(height: 1)
+
+                Button(action: {
+                    if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_AudioCapture") {
+                        NSWorkspace.shared.open(url)
+                    }
+                }) {
+                    HStack {
+                        Image(systemName: "lock.shield")
+                        Text("Open System Audio Recording Privacy")
+                        Spacer()
+                        Image(systemName: "arrow.up.right")
+                            .font(.system(size: 10))
+                    }
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundStyle(p.textPrimary)
+                    .padding(.horizontal, 11)
+                    .frame(height: 32)
+                    .background(p.controlBg, in: RoundedRectangle(cornerRadius: 8))
+                    .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(p.subtleBorder, lineWidth: 1))
+                }
+                .buttonStyle(.plain)
+
+                Button(action: {
+                    engine.shutdownAllTaps()
+                    NSApp.terminate(nil)
+                }) {
+                    Text("Quit ToneTap")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(.red)
+                        .frame(maxWidth: .infinity)
+                        .frame(height: 32)
+                        .background(Color.red.opacity(0.10), in: RoundedRectangle(cornerRadius: 8))
+                }
+                .buttonStyle(.plain)
+            }
+            .padding(14)
+        }
+    }
+
+    // MARK: Helpers
+
+    private func savePreset(for app: RunningAudioApp) {
+        if let err = engine.saveCustomPreset(name: newPresetName, from: app) {
+            presetError = err
+        } else {
+            newPresetName = ""
+            presetError = nil
+        }
     }
 
     private func balanceLabel(_ value: Float) -> String {
@@ -1899,22 +2812,428 @@ struct MenuBarPopoverView: View {
         return value < 0 ? "L \\(pct)%" : "R \\(pct)%"
     }
 
-    private func bandLabel(_ value: Float) -> String {
-        let rounded = (value * 2).rounded() / 2
-        if abs(rounded) < 0.05 { return "0" }
-        return rounded > 0 ? "+\\(Int(rounded))" : "\\(Int(rounded))"
+    private func formatSampleRate(_ rate: Double) -> String {
+        if rate >= 1000 {
+            let khz = rate / 1000.0
+            return khz.truncatingRemainder(dividingBy: 1) == 0 ? "\\(Int(khz)) kHz" : String(format: "%.1f kHz", khz)
+        }
+        return "\\(Int(rate)) Hz"
+    }
+
+    private func formatDbLabel(_ linear: Double) -> String {
+        if linear <= 0.0001 { return "-∞ dB" }
+        let db = 20.0 * log10(linear)
+        if abs(db) < 0.05 { return "0.0 dB" }
+        return String(format: "%+.1f dB", db)
     }
 
     private func freqLabel(_ freq: Double) -> String {
-        if freq >= 1000 {
-            return "\\(Int(freq / 1000))k"
+        freq >= 1000 ? "\\(Int(freq / 1000))k" : "\\(Int(freq))"
+    }
+}
+
+// MARK: - Custom Native Controls (Matching Web Preview)
+
+private struct WindowTransparencyBridge: NSViewRepresentable {
+    func makeNSView(context: Context) -> NSView {
+        let view = NSView()
+        DispatchQueue.main.async {
+            if let window = view.window {
+                window.isOpaque = false
+                window.backgroundColor = .clear
+                window.hasShadow = true
+            }
         }
-        return "\\(Int(freq))"
+        return view
+    }
+
+    func updateNSView(_ nsView: NSView, context: Context) {
+        DispatchQueue.main.async {
+            if let window = nsView.window {
+                window.isOpaque = false
+                window.backgroundColor = .clear
+                window.hasShadow = true
+            }
+        }
+    }
+}
+
+private struct VisualEffectGlass: NSViewRepresentable {
+    let material: NSVisualEffectView.Material
+    let blendingMode: NSVisualEffectView.BlendingMode
+
+    func makeNSView(context: Context) -> NSVisualEffectView {
+        let view = NSVisualEffectView()
+        view.material = material
+        view.blendingMode = blendingMode
+        view.state = .active
+        return view
+    }
+
+    func updateNSView(_ nsView: NSVisualEffectView, context: Context) {
+        nsView.material = material
+        nsView.blendingMode = blendingMode
+    }
+}
+
+private struct SegmentedLevelMeter: View {
+    let level: Double
+    let muted: Bool
+    let palette: ToneTapPalette
+    private let segments = 8
+
+    var body: some View {
+        HStack(spacing: 2) {
+            ForEach(0..<segments, id: \\.self) { i in
+                let threshold = Double(i + 1) / Double(segments)
+                let active = !muted && level >= (threshold * 0.85)
+                RoundedRectangle(cornerRadius: 1.5)
+                    .fill(active ? (i >= 7 ? palette.amber : palette.accent) : palette.track)
+                    .frame(width: 6, height: 3.5)
+            }
+        }
+    }
+}
+
+private struct SlimFaderSlider: View {
+    @Binding var value: Double
+    let range: ClosedRange<Double>
+    let muted: Bool
+    var unityMark: Double? = nil
+    let palette: ToneTapPalette
+
+    private var span: Double { max(0.0001, range.upperBound - range.lowerBound) }
+    private var fraction: Double { max(0, min(1, (value - range.lowerBound) / span)) }
+
+    var body: some View {
+        GeometryReader { geo in
+            let w = geo.size.width
+            let thumbSize: CGFloat = 14
+            let trackH: CGFloat = 4.5
+            let usable = max(1, w - thumbSize)
+            let thumbX = usable * CGFloat(fraction)
+            let isOver = unityMark.map { value > $0 + 0.01 } ?? false
+            let fillColor = muted ? Color.gray.opacity(0.45) : (isOver ? palette.amber : palette.accent)
+
+            ZStack(alignment: .leading) {
+                Capsule()
+                    .fill(palette.track)
+                    .frame(height: trackH)
+                    .padding(.horizontal, thumbSize / 2)
+
+                Capsule()
+                    .fill(fillColor)
+                    .frame(width: max(0, thumbX + thumbSize / 2 - 4), height: trackH)
+                    .padding(.leading, thumbSize / 2)
+
+                if let unity = unityMark, unity < range.upperBound {
+                    let uFrac = (unity - range.lowerBound) / span
+                    Rectangle()
+                        .fill(palette.textSecondary.opacity(0.55))
+                        .frame(width: 1.5, height: 9)
+                        .offset(x: thumbSize / 2 + usable * CGFloat(uFrac) - 0.75)
+                }
+
+                Circle()
+                    .fill(palette.thumb)
+                    .frame(width: thumbSize, height: thumbSize)
+                    .overlay(Circle().strokeBorder(Color.black.opacity(0.22), lineWidth: 0.75))
+                    .shadow(color: Color.black.opacity(0.32), radius: 2, x: 0, y: 1)
+                    .offset(x: thumbX)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .contentShape(Rectangle())
+            .gesture(
+                DragGesture(minimumDistance: 0)
+                    .onChanged { gesture in
+                        let clamped = max(0, min(1, (gesture.location.x - thumbSize / 2) / usable))
+                        value = range.lowerBound + Double(clamped) * span
+                    }
+            )
+        }
+        .frame(height: 18)
+    }
+}
+
+private struct SlimBalanceSlider: View {
+    @Binding var value: Double // -1 ... +1
+    let palette: ToneTapPalette
+
+    var body: some View {
+        GeometryReader { geo in
+            let w = geo.size.width
+            let thumbSize: CGFloat = 14
+            let usable = max(1, w - thumbSize)
+            let frac = max(0, min(1, (value + 1.0) / 2.0))
+            let centerX = thumbSize / 2 + usable / 2
+            let thumbX = usable * CGFloat(frac)
+            let fillStart = min(centerX, thumbX + thumbSize / 2)
+            let fillWidth = abs((thumbX + thumbSize / 2) - centerX)
+
+            ZStack(alignment: .leading) {
+                Capsule()
+                    .fill(palette.track)
+                    .frame(height: 4)
+                    .padding(.horizontal, thumbSize / 2)
+
+                if fillWidth > 1 {
+                    Capsule()
+                        .fill(palette.accent)
+                        .frame(width: fillWidth, height: 4)
+                        .offset(x: fillStart)
+                }
+
+                Rectangle()
+                    .fill(palette.textSecondary.opacity(0.55))
+                    .frame(width: 1.5, height: 9)
+                    .offset(x: centerX - 0.75)
+
+                Circle()
+                    .fill(palette.thumb)
+                    .frame(width: thumbSize, height: thumbSize)
+                    .overlay(Circle().strokeBorder(Color.black.opacity(0.22), lineWidth: 0.75))
+                    .shadow(color: Color.black.opacity(0.32), radius: 2, x: 0, y: 1)
+                    .offset(x: thumbX)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .contentShape(Rectangle())
+            .gesture(
+                DragGesture(minimumDistance: 0)
+                    .onChanged { gesture in
+                        let clamped = max(0, min(1, (gesture.location.x - thumbSize / 2) / usable))
+                        let raw = Double(clamped) * 2.0 - 1.0
+                        value = abs(raw) < 0.04 ? 0.0 : raw
+                    }
+            )
+            .highPriorityGesture(
+                TapGesture(count: 2).onEnded {
+                    value = 0.0
+                }
+            )
+        }
+        .frame(height: 18)
+    }
+}
+
+private struct VerticalEqFader: View {
+    let label: String
+    @Binding var value: Double
+    let accentValue: Bool
+    let palette: ToneTapPalette
+
+    private var readout: String {
+        let rounded = (value * 2).rounded() / 2
+        if abs(rounded) < 0.05 { return "0" }
+        let formatted = rounded.truncatingRemainder(dividingBy: 1) == 0 ? "\\(Int(rounded))" : String(format: "%.1f", rounded)
+        return rounded > 0 ? "+\\(formatted)" : formatted
+    }
+
+    var body: some View {
+        VStack(spacing: 4) {
+            Text(readout)
+                .font(.system(size: 9, weight: accentValue ? .semibold : .regular, design: .monospaced))
+                .foregroundStyle(accentValue ? palette.accent : palette.textSecondary)
+                .lineLimit(1)
+                .minimumScaleFactor(0.8)
+
+            GeometryReader { geo in
+                let h = geo.size.height
+                let w = geo.size.width
+                let capH: CGFloat = 10
+                let usable = max(1, h - capH)
+                let norm = max(0, min(1, (12.0 - value) / 24.0))
+                let capY = usable * CGFloat(norm)
+
+                ZStack(alignment: .top) {
+                    Capsule()
+                        .fill(palette.track)
+                        .frame(width: 4, height: h - capH)
+                        .offset(y: capH / 2)
+
+                    RoundedRectangle(cornerRadius: 2.5, style: .continuous)
+                        .fill(palette.thumb)
+                        .frame(width: 18, height: capH)
+                        .overlay(RoundedRectangle(cornerRadius: 2.5).strokeBorder(Color.black.opacity(0.30), lineWidth: 0.75))
+                        .shadow(color: Color.black.opacity(0.35), radius: 2, x: 0, y: 1)
+                        .offset(y: capY)
+                }
+                .frame(width: w, height: h)
+                .contentShape(Rectangle())
+                .gesture(
+                    DragGesture(minimumDistance: 0)
+                        .onChanged { gesture in
+                            let clamped = max(0, min(1, (gesture.location.y - capH / 2) / usable))
+                            let raw = 12.0 - Double(clamped) * 24.0
+                            value = (raw * 2).rounded() / 2
+                        }
+                )
+                .highPriorityGesture(
+                    TapGesture(count: 2).onEnded {
+                        value = 0
+                    }
+                )
+            }
+            .frame(height: 88)
+
+            Text(label)
+                .font(.system(size: 9, design: .monospaced))
+                .foregroundStyle(palette.textSecondary)
+        }
+        .frame(maxWidth: .infinity)
+    }
+}
+
+private struct EqCurveCanvas: View {
+    let bands: [Float]
+    let preampDB: Float
+    let enabled: Bool
+    let highPassHz: Float
+    let palette: ToneTapPalette
+    let onBandChange: (Int, Float) -> Void
+
+    @State private var draggingBand: Int?
+
+    var body: some View {
+        GeometryReader { geo in
+            let w = geo.size.width
+            let h = geo.size.height
+            let padL: CGFloat = 24
+            let padR: CGFloat = 8
+            let padT: CGFloat = 8
+            let padB: CGFloat = 16
+            let plotW = max(1, w - padL - padR)
+            let plotH = max(1, h - padT - padB)
+            let zeroY = padT + plotH * 0.5
+
+            ZStack {
+                Canvas { ctx, _ in
+                    let gridDBs: [Double] = [12, 6, 0, -6, -12]
+                    for db in gridDBs {
+                        let y = padT + CGFloat((15.0 - db) / 30.0) * plotH
+                        var line = Path()
+                        line.move(to: CGPoint(x: padL, y: y))
+                        line.addLine(to: CGPoint(x: w - padR, y: y))
+                        ctx.stroke(
+                            line,
+                            with: .color(db == 0 ? palette.textSecondary.opacity(0.35) : palette.textSecondary.opacity(0.14)),
+                            style: StrokeStyle(lineWidth: db == 0 ? 1 : 0.75, dash: db == 0 ? [] : [3, 3])
+                        )
+                        if db == 12 || db == 6 || db == 0 || db == -6 || db == -12 {
+                            let label = db > 0 ? "+\\(Int(db))" : "\\(Int(db))"
+                            ctx.draw(
+                                Text(label).font(.system(size: 7.5, design: .monospaced)).foregroundColor(palette.textSecondary),
+                                at: CGPoint(x: 11, y: y)
+                            )
+                        }
+                    }
+
+                    // Frequency labels
+                    for freq in EQProcessor.frequencies {
+                        let x = padL + CGFloat(freqToNorm(freq)) * plotW
+                        let label = freq >= 1000 ? "\\(Int(freq / 1000))k" : "\\(Int(freq))"
+                        ctx.draw(
+                            Text(label).font(.system(size: 7.5, design: .monospaced)).foregroundColor(palette.textSecondary),
+                            at: CGPoint(x: x, y: h - 6)
+                        )
+                    }
+
+                    // Smooth curve
+                    let steps = 72
+                    var curvePath = Path()
+                    for i in 0...steps {
+                        let norm = Double(i) / Double(steps)
+                        let freq = 20.0 * pow(1000.0, norm)
+                        let db = computeResponseDB(freq: freq)
+                        let px = padL + CGFloat(norm) * plotW
+                        let py = padT + CGFloat((15.0 - max(-15.0, min(15.0, db))) / 30.0) * plotH
+                        if i == 0 { curvePath.move(to: CGPoint(x: px, y: py)) }
+                        else { curvePath.addLine(to: CGPoint(x: px, y: py)) }
+                    }
+
+                    var fillPath = curvePath
+                    fillPath.addLine(to: CGPoint(x: padL + plotW, y: zeroY))
+                    fillPath.addLine(to: CGPoint(x: padL, y: zeroY))
+                    fillPath.closeSubpath()
+
+                    let curveColor = enabled ? palette.accent : Color.gray.opacity(0.6)
+                    ctx.fill(fillPath, with: .linearGradient(
+                        Gradient(colors: [curveColor.opacity(enabled ? 0.28 : 0.08), curveColor.opacity(0.02)]),
+                        startPoint: CGPoint(x: 0, y: padT),
+                        endPoint: CGPoint(x: 0, y: padT + plotH)
+                    ))
+                    ctx.stroke(curvePath, with: .color(curveColor), lineWidth: 1.75)
+
+                    // Interactive nodes
+                    for idx in 0..<EQProcessor.frequencies.count {
+                        let freq = EQProcessor.frequencies[idx]
+                        let bandDB = idx < bands.count ? Double(bands[idx]) : 0
+                        let x = padL + CGFloat(freqToNorm(freq)) * plotW
+                        let y = padT + CGFloat((15.0 - max(-15.0, min(15.0, enabled ? bandDB : 0))) / 30.0) * plotH
+                        let r: CGFloat = draggingBand == idx ? 5.0 : 3.5
+                        let nodeRect = CGRect(x: x - r, y: y - r, width: r * 2, height: r * 2)
+                        ctx.fill(Path(ellipseIn: nodeRect), with: .color(palette.isDark ? Color(red: 0.09, green: 0.1, blue: 0.13) : .white))
+                        ctx.stroke(Path(ellipseIn: nodeRect), with: .color(curveColor), lineWidth: 1.75)
+                    }
+                }
+            }
+            .contentShape(Rectangle())
+            .gesture(
+                DragGesture(minimumDistance: 0)
+                    .onChanged { gesture in
+                        let idx = draggingBand ?? nearestBandIndex(x: gesture.location.x, padL: padL, plotW: plotW)
+                        draggingBand = idx
+                        let normY = (gesture.location.y - padT) / plotH
+                        let rawDB = 15.0 - Double(normY) * 30.0
+                        let clamped = max(-12.0, min(12.0, (rawDB * 2.0).rounded() / 2.0))
+                        onBandChange(idx, Float(clamped))
+                    }
+                    .onEnded { _ in
+                        draggingBand = nil
+                    }
+            )
+        }
+    }
+
+    private func freqToNorm(_ freq: Double) -> Double {
+        let clamped = max(20.0, min(20000.0, freq))
+        return log10(clamped / 20.0) / 3.0
+    }
+
+    private func nearestBandIndex(x: CGFloat, padL: CGFloat, plotW: CGFloat) -> Int {
+        var bestIdx = 0
+        var bestDist = CGFloat.greatestFiniteMagnitude
+        for (idx, freq) in EQProcessor.frequencies.enumerated() {
+            let bx = padL + CGFloat(freqToNorm(freq)) * plotW
+            let dist = abs(x - bx)
+            if dist < bestDist {
+                bestDist = dist
+                bestIdx = idx
+            }
+        }
+        return bestIdx
+    }
+
+    private func computeResponseDB(freq: Double) -> Double {
+        guard enabled else { return 0 }
+        var total = Double(preampDB)
+        let logF = log2(freq)
+        for (idx, center) in EQProcessor.frequencies.enumerated() {
+            let g = idx < bands.count ? Double(bands[idx]) : 0
+            if abs(g) < 0.01 { continue }
+            let d = logF - log2(center)
+            total += g * exp(-(d * d) / 0.72)
+        }
+        if highPassHz > 20.5 && freq < Double(highPassHz) * 2.0 {
+            let ratio = max(0.05, freq / Double(highPassHz))
+            if ratio < 1.0 {
+                total += 20.0 * log10(ratio * ratio)
+            }
+        }
+        return max(-15.0, min(15.0, total))
     }
 }
 
 /// Built-in & exported EQ presets (${customPresets.length} custom presets).
-/// Running apps and audio devices are discovered live from CoreAudio & NSWorkspace.
 public enum SeedConfiguration {
     public static let builtInPresets: [EQPreset] = [
 ${exportedPresets}
@@ -1973,28 +3292,21 @@ echo "Note: Grant System Audio Recording permission when prompted."
 
   const readme = `# ToneTap for macOS 26+ & 27+
 
-Native Swift 6 menu bar application replacing SoundSource with zero kernel extensions.
+Native Swift 6 menu bar application matching ToneTap's compact frosted-glass design with zero kernel extensions.
 
 ## What It Does
-- **Live Running App Detection**: Automatically discovers real running applications via \`NSWorkspace\` and CoreAudio's \`kAudioHardwarePropertyProcessObjectList\`, showing real app icons and a live playing-audio indicator.
-- **Live CoreAudio Output Devices**: Lists all connected output devices (including external USB audio interfaces like the **M-Audio AIR 192|4** and **Focusrite Scarlett 2i2**), detecting whether each interface supports settable hardware volume.
-- **Software Volume & Global L/R Balance**: Automatically engages a global CoreAudio Process Tap (excluding ToneTap's own PID to prevent feedback) for USB interfaces without native macOS volume control or whenever global stereo balance is adjusted.
-- **Per-App Routing & 10-Band EQ**: Click any running app to expand its Routing dropdown, EQ Preset dropdown, 10-band \`vDSP_biquad\` EQ sliders (supporting both interleaved & non-interleaved stereo), High-Pass Filter, App Pan, Overdrive (400%), and custom preset management.
+- **Compact Glass Menu Bar UI**: Matches the web preview—slim custom faders, live 8-segment LED level meters, dark/light toggle, global L/R balance with center detent, and an attached left side panel that slides open on demand.
+- **Live Running App Detection**: Automatically discovers real running applications via \`NSWorkspace\` and CoreAudio's \`kAudioHardwarePropertyProcessObjectList\`, showing real app icons.
+- **Live CoreAudio Devices**: Lists connected output & input devices (including external USB interfaces like **M-Audio AIR 192|4** and **Focusrite Scarlett 2i2**), detecting hardware volume support automatically.
+- **Per-App Routing & 10-Band EQ**: Click any app to open its side panel with streamlined Routing & Preset dropdowns, an interactive SwiftUI \`Canvas\` frequency response curve, 11 vertical faders (\`Pre\` + \`32\`–\`16k\`), High-Pass Filter, App Pan, Overdrive (400%), Magic Boost, and custom presets.
 
-## Build & Run as a Real \`.app\` Bundle (Recommended)
-Running a bare binary via \`swift run\` lacks an \`Info.plist\`, so macOS will refuse \`AudioHardwareCreateProcessTap\`. Always build and launch \`ToneTap.app\`:
-
+## Build & Run
 \`\`\`bash
 bash build-app.sh
 open ToneTap.app
 \`\`\`
 
-When macOS prompts for **System Audio Recording** permission, allow ToneTap (or enable it in **System Settings → Privacy & Security → System Audio Recording**).
-
-## Permissions
-Included automatically in \`Info.plist\`:
-- \`NSAudioCaptureUsageDescription\` — Required for CoreAudio Process Taps on macOS 14.2 / 15 / 26 / 27+.
-- \`LSUIElement = true\` — Runs cleanly in the menu bar without a Dock icon.
+Grant **System Audio Recording** permission when prompted.
 `;
 
   return [
@@ -2009,21 +3321,21 @@ Included automatically in \`Info.plist\`:
       filename: 'AudioTapEngine.swift',
       path: 'Sources/ToneTap/AudioTapEngine.swift',
       language: 'swift',
-      summary: 'Live running app & CoreAudio device discovery, process taps, routing & software volume',
+      summary: 'Live running apps, CoreAudio input/output devices, Process Taps & peak metering',
       content: audioTapEngine,
     },
     {
       filename: 'EQProcessor.swift',
       path: 'Sources/ToneTap/EQProcessor.swift',
       language: 'swift',
-      summary: 'Real-time safe 10-band vDSP_biquad EQ, HPF & balance for interleaved/non-interleaved stereo',
+      summary: 'Real-time 10-band vDSP_biquad EQ, HPF, balance & peak metering',
       content: eqProcessor,
     },
     {
       filename: 'ToneTapApp.swift',
       path: 'Sources/ToneTap/ToneTapApp.swift',
       language: 'swift',
-      summary: 'Native MenuBarExtra with real app icons, system output balance & expandable Routing + EQ',
+      summary: 'Custom frosted-glass SwiftUI UI matching the web preview (slim faders, LED meters, interactive EQ curve, attached side panel)',
       content: toneTapApp,
     },
     {
@@ -2037,7 +3349,7 @@ Included automatically in \`Info.plist\`:
       filename: 'build-app.sh',
       path: 'build-app.sh',
       language: 'bash',
-      summary: 'Builds, packages, and ad-hoc signs ToneTap.app so macOS grants audio capture permission',
+      summary: 'Builds, packages, and ad-hoc signs ToneTap.app',
       content: buildAppScript,
     },
     {
