@@ -1,0 +1,510 @@
+import AppKit
+import AudioToolbox
+import CoreAudio
+import Darwin
+import Foundation
+import OSLog
+
+// MARK: - Device & App Discovery, Attribution & CoreAudio Helpers
+
+extension AudioTapEngine {
+    // MARK: - Device & App Discovery
+
+    public func refreshDevices() {
+        let systemObj = AudioObjectID(kAudioObjectSystemObject)
+        var devicesAddr = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyDevices,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+
+        var dataSize: UInt32 = 0
+        guard AudioObjectGetPropertyDataSize(systemObj, &devicesAddr, 0, nil, &dataSize) == noErr,
+              dataSize > 0 else {
+            return
+        }
+
+        let count = Int(dataSize) / MemoryLayout<AudioObjectID>.stride
+        var deviceIDs = [AudioObjectID](repeating: 0, count: count)
+        guard AudioObjectGetPropertyData(systemObj, &devicesAddr, 0, nil, &dataSize, &deviceIDs) == noErr else {
+            return
+        }
+
+        let defaultOutID = getDefaultDeviceID(selector: kAudioHardwarePropertyDefaultOutputDevice)
+        let defaultInID = getDefaultDeviceID(selector: kAudioHardwarePropertyDefaultInputDevice)
+        var outputs: [OutputAudioDevice] = []
+        var inputs: [InputAudioDevice] = []
+
+        for devID in deviceIDs {
+            guard let uid = getStringProperty(devID, selector: kAudioDevicePropertyDeviceUID),
+                  !uid.hasPrefix("com.tonetap.agg.") else { continue }
+            let name = getStringProperty(devID, selector: kAudioDevicePropertyDeviceNameCFString) ?? uid
+            if name.hasPrefix("ToneTap Aggregate") || name.hasPrefix("ToneTap Software Volume") {
+                continue
+            }
+            let transport = getTransportLabel(devID)
+            let sampleRate = getNominalSampleRate(devID)
+
+            let outChannels = getChannelCount(devID, scope: kAudioDevicePropertyScopeOutput)
+            if outChannels > 0 {
+                outputs.append(OutputAudioDevice(
+                    objectID: devID,
+                    uid: uid,
+                    name: name,
+                    transport: transport,
+                    sampleRate: sampleRate,
+                    outputChannels: outChannels,
+                    hasHardwareVolume: deviceSupportsHardwareVolume(devID),
+                    isDefault: devID == defaultOutID
+                ))
+            }
+
+            let inChannels = getChannelCount(devID, scope: kAudioDevicePropertyScopeInput)
+            if inChannels > 0 {
+                inputs.append(InputAudioDevice(
+                    objectID: devID,
+                    uid: uid,
+                    name: name,
+                    transport: transport,
+                    sampleRate: sampleRate,
+                    inputChannels: inChannels,
+                    isDefault: devID == defaultInID
+                ))
+            }
+        }
+
+        outputs.sort {
+            if $0.isDefault != $1.isDefault { return $0.isDefault }
+            return $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending
+        }
+        inputs.sort {
+            if $0.isDefault != $1.isDefault { return $0.isDefault }
+            return $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending
+        }
+
+        outputDevices = outputs
+        inputDevices = inputs
+        defaultOutputDevice = outputs.first(where: { $0.isDefault }) ?? outputs.first
+        defaultInputDevice = inputs.first(where: { $0.isDefault }) ?? inputs.first
+        updateSoftwareVolumeMode()
+    }
+
+    public func refreshRunningApps() {
+        let myPID = getpid()
+        let audioProcesses = queryAudioProcessObjects()
+
+        var audioByPID: [pid_t: (objectID: AudioObjectID, bundleID: String?, isPlaying: Bool)] = [:]
+        var audioByBundle: [String: (objectID: AudioObjectID, pid: pid_t, isPlaying: Bool)] = [:]
+
+        for proc in audioProcesses {
+            guard proc.pid != myPID else { continue }
+            audioByPID[proc.pid] = (proc.objectID, proc.bundleID, proc.isPlaying)
+            if let bid = proc.bundleID, !bid.isEmpty {
+                let existing = audioByBundle[bid]
+                if existing == nil || (proc.isPlaying && !(existing?.isPlaying ?? false)) {
+                    audioByBundle[bid] = (proc.objectID, proc.pid, proc.isPlaying)
+                }
+            }
+        }
+
+        var byBundle: [String: RunningAudioApp] = [:]
+
+        for app in NSWorkspace.shared.runningApplications {
+            guard app.activationPolicy == .regular,
+                  app.processIdentifier != myPID,
+                  let bundleID = app.bundleIdentifier,
+                  !bundleID.isEmpty,
+                  bundleID != Bundle.main.bundleIdentifier else {
+                continue
+            }
+
+            let pidMatch = audioByPID[app.processIdentifier]
+            let bundleMatch = audioByBundle[bundleID]
+            let processObjectID = pidMatch?.objectID ?? bundleMatch?.objectID ?? translatePIDToProcessObject(app.processIdentifier) ?? AudioObjectID(kAudioObjectUnknown)
+            let isPlaying = (pidMatch?.isPlaying ?? false) || (bundleMatch?.isPlaying ?? false)
+
+            byBundle[bundleID] = RunningAudioApp(
+                bundleID: bundleID,
+                pid: app.processIdentifier,
+                displayName: cleanDisplayName(app.localizedName ?? friendlyNameFromBundleID(bundleID)),
+                icon: app.icon,
+                processObjectID: processObjectID,
+                isPlayingAudio: isPlaying
+            )
+        }
+
+        for proc in audioProcesses where proc.isPlaying && proc.pid != myPID {
+            // Skip if this exact PID or bundle ID is already attached to a regular app.
+            if let existingKey = byBundle.first(where: { $0.value.pid == proc.pid || $0.value.processObjectID == proc.objectID })?.key {
+                byBundle[existingKey]?.isPlayingAudio = true
+                byBundle[existingKey]?.processObjectID = proc.objectID
+                continue
+            }
+
+            if let bundleID = proc.bundleID, !bundleID.isEmpty, var existing = byBundle[bundleID] {
+                existing.isPlayingAudio = true
+                existing.processObjectID = proc.objectID
+                byBundle[bundleID] = existing
+                continue
+            }
+
+            // Resolve helper/sub-process (e.g. Chrome PWA "helper", Electron Helper, WebKit)
+            // back to its owning app name, bundle ID, and icon (just like SoundSource).
+            if let owner = resolveOwningApplication(forPID: proc.pid, bundleID: proc.bundleID, regularByBundle: byBundle) {
+                if var existing = byBundle[owner.bundleID] {
+                    existing.isPlayingAudio = true
+                    existing.processObjectID = proc.objectID
+                    byBundle[owner.bundleID] = existing
+                } else {
+                    byBundle[owner.bundleID] = RunningAudioApp(
+                        bundleID: owner.bundleID,
+                        pid: owner.pid,
+                        displayName: owner.displayName,
+                        icon: owner.icon,
+                        processObjectID: proc.objectID,
+                        isPlayingAudio: true
+                    )
+                }
+                continue
+            }
+
+            let rawBundle = proc.bundleID ?? "pid.\(proc.pid)"
+            let running = NSRunningApplication(processIdentifier: proc.pid)
+            let fallbackName = cleanDisplayName(running?.localizedName ?? friendlyNameFromBundleID(rawBundle))
+            byBundle[rawBundle] = RunningAudioApp(
+                bundleID: rawBundle,
+                pid: proc.pid,
+                displayName: fallbackName,
+                icon: running?.icon,
+                processObjectID: proc.objectID,
+                isPlayingAudio: true
+            )
+        }
+
+        let sorted = byBundle.values.sorted {
+            let aPin = settings(for: $0.bundleID).pinned
+            let bPin = settings(for: $1.bundleID).pinned
+            if aPin != bPin { return aPin }
+            if $0.isPlayingAudio != $1.isPlayingAudio { return $0.isPlayingAudio }
+            let aTapped = activeTaps[$0.bundleID] != nil
+            let bTapped = activeTaps[$1.bundleID] != nil
+            if aTapped != bTapped { return aTapped }
+            return $0.displayName.localizedCaseInsensitiveCompare($1.displayName) == .orderedAscending
+        }
+
+        runningApps = sorted
+
+        let liveBundleIDs = Set(sorted.map(\.bundleID))
+        for bundleID in Array(activeTaps.keys) where !liveBundleIDs.contains(bundleID) {
+            stopTap(for: bundleID)
+        }
+    }
+
+    // MARK: - Helper & Sub-Process App Attribution (Matches SoundSource)
+
+    struct ResolvedOwner {
+        let bundleID: String
+        let pid: pid_t
+        let displayName: String
+        let icon: NSImage?
+    }
+
+    func resolveOwningApplication(
+        forPID pid: pid_t,
+        bundleID: String?,
+        regularByBundle: [String: RunningAudioApp]
+    ) -> ResolvedOwner? {
+        // 1. Walk up the parent PID chain to find the nearest regular GUI app (e.g. YouTube Music PWA, Chrome, Discord).
+        var visited = Set<pid_t>()
+        var currentPID = pid
+        for _ in 0..<6 {
+            guard currentPID > 1, visited.insert(currentPID).inserted else { break }
+            if currentPID != pid,
+               let ancestor = NSRunningApplication(processIdentifier: currentPID),
+               ancestor.activationPolicy == .regular,
+               let ancBundle = ancestor.bundleIdentifier,
+               !ancBundle.isEmpty,
+               ancBundle != Bundle.main.bundleIdentifier {
+                return ResolvedOwner(
+                    bundleID: ancBundle,
+                    pid: ancestor.processIdentifier,
+                    displayName: cleanDisplayName(ancestor.localizedName ?? friendlyNameFromBundleID(ancBundle)),
+                    icon: ancestor.icon
+                )
+            }
+            guard let nextParent = parentPID(of: currentPID) else { break }
+            currentPID = nextParent
+        }
+
+        // 2. Match helper bundle ID suffixes (e.g. "com.google.Chrome.helper.audio" -> "com.google.Chrome").
+        if let bundleID, !bundleID.isEmpty {
+            for candidate in parentBundleIDCandidates(from: bundleID) {
+                if let match = regularByBundle[candidate] {
+                    return ResolvedOwner(
+                        bundleID: match.bundleID,
+                        pid: match.pid,
+                        displayName: match.displayName,
+                        icon: match.icon
+                    )
+                }
+                if let running = NSRunningApplication.runningApplications(withBundleIdentifier: candidate).first(where: { $0.activationPolicy == .regular }) {
+                    return ResolvedOwner(
+                        bundleID: candidate,
+                        pid: running.processIdentifier,
+                        displayName: cleanDisplayName(running.localizedName ?? friendlyNameFromBundleID(candidate)),
+                        icon: running.icon
+                    )
+                }
+            }
+        }
+
+        // 3. Walk the executable/bundle path to its outermost enclosing ".app" bundle.
+        let running = NSRunningApplication(processIdentifier: pid)
+        let bundlePath = running?.bundleURL?.path ?? executablePath(of: pid)
+        if let bundlePath, let outerAppURL = outermostAppBundleURL(fromPath: bundlePath) {
+            let bundle = Bundle(url: outerAppURL)
+            let outerBundleID = bundle?.bundleIdentifier ?? bundleID ?? "app.\(outerAppURL.lastPathComponent)"
+            let infoDict = bundle?.infoDictionary
+            let rawName = (infoDict?["CFBundleDisplayName"] as? String)
+                ?? (infoDict?["CFBundleName"] as? String)
+                ?? outerAppURL.deletingPathExtension().lastPathComponent
+            let cleanName = cleanDisplayName(rawName)
+            let icon = NSWorkspace.shared.icon(forFile: outerAppURL.path)
+            return ResolvedOwner(
+                bundleID: outerBundleID,
+                pid: pid,
+                displayName: cleanName,
+                icon: icon
+            )
+        }
+
+        return nil
+    }
+
+    func parentPID(of pid: pid_t) -> pid_t? {
+        var info = proc_bsdinfo()
+        let expected = Int32(MemoryLayout<proc_bsdinfo>.size)
+        let bytes = proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, expected)
+        guard bytes == expected, info.pbi_ppid > 1 else { return nil }
+        return pid_t(info.pbi_ppid)
+    }
+
+    func executablePath(of pid: pid_t) -> String? {
+        var buffer = [CChar](repeating: 0, count: Int(MAXPATHLEN) * 4)
+        let len = proc_pidpath(pid, &buffer, UInt32(buffer.count))
+        guard len > 0 else { return nil }
+        return String(decoding: buffer.prefix(Int(len)).map { UInt8(bitPattern: $0) }, as: UTF8.self)
+    }
+
+    func outermostAppBundleURL(fromPath path: String) -> URL? {
+        let components = URL(fileURLWithPath: path).pathComponents
+        var prefix: [String] = []
+        for comp in components {
+            prefix.append(comp)
+            if comp.lowercased().hasSuffix(".app") {
+                return NSURL.fileURL(withPathComponents: prefix)
+            }
+        }
+        return nil
+    }
+
+    func parentBundleIDCandidates(from bundleID: String) -> [String] {
+        let helperSegments: Set<String> = [
+            "helper", "renderer", "gpu", "plugin", "audio", "alerts",
+            "webcontent", "networking", "graphics", "crashpad", "service", "xpc"
+        ]
+        var parts = bundleID.split(separator: ".").map(String.init)
+        var candidates: [String] = []
+        while parts.count > 2 {
+            let last = parts[parts.count - 1].lowercased()
+            if helperSegments.contains(last) || last.hasPrefix("helper") {
+                parts.removeLast()
+                candidates.append(parts.joined(separator: "."))
+            } else {
+                break
+            }
+        }
+        return candidates
+    }
+
+    func cleanDisplayName(_ name: String) -> String {
+        let suffixes = [
+            " Helper (Renderer)",
+            " Helper (Plugin)",
+            " Helper (GPU)",
+            " Helper (Audio)",
+            " Helper (Alerts)",
+            " Helper",
+            " Web Content",
+            " Networking"
+        ]
+        var result = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        for suffix in suffixes {
+            if result.lowercased().hasSuffix(suffix.lowercased()), result.count > suffix.count {
+                result = String(result.dropLast(suffix.count)).trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+        }
+        return result.isEmpty ? name : result
+    }
+
+    func friendlyNameFromBundleID(_ bundleID: String) -> String {
+        let skip: Set<String> = [
+            "helper", "renderer", "gpu", "plugin", "audio", "alerts",
+            "webcontent", "networking", "app", "com", "org", "net"
+        ]
+        let parts = bundleID.split(separator: ".").map(String.init)
+        for part in parts.reversed() {
+            if !skip.contains(part.lowercased()) {
+                return part
+            }
+        }
+        return parts.last ?? bundleID
+    }
+
+    func queryAudioProcessObjects() -> [(objectID: AudioObjectID, pid: pid_t, bundleID: String?, isPlaying: Bool)] {
+        let systemObj = AudioObjectID(kAudioObjectSystemObject)
+        var address = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyProcessObjectList,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var dataSize: UInt32 = 0
+        guard AudioObjectGetPropertyDataSize(systemObj, &address, 0, nil, &dataSize) == noErr,
+              dataSize > 0 else {
+            return []
+        }
+        let count = Int(dataSize) / MemoryLayout<AudioObjectID>.stride
+        var list = [AudioObjectID](repeating: 0, count: count)
+        guard AudioObjectGetPropertyData(systemObj, &address, 0, nil, &dataSize, &list) == noErr else {
+            return []
+        }
+
+        return list.compactMap { objectID in
+            var pid: pid_t = 0
+            var pidSize = UInt32(MemoryLayout<pid_t>.size)
+            var pidAddr = AudioObjectPropertyAddress(
+                mSelector: kAudioProcessPropertyPID,
+                mScope: kAudioObjectPropertyScopeGlobal,
+                mElement: kAudioObjectPropertyElementMain
+            )
+            let pidOK = AudioObjectGetPropertyData(objectID, &pidAddr, 0, nil, &pidSize, &pid) == noErr
+            guard pidOK, pid > 0 else { return nil }
+
+            let bundleID = getStringProperty(objectID, selector: kAudioProcessPropertyBundleID)
+            var isRunningOut: UInt32 = 0
+            var outSize = UInt32(MemoryLayout<UInt32>.size)
+            var outAddr = AudioObjectPropertyAddress(
+                mSelector: kAudioProcessPropertyIsRunningOutput,
+                mScope: kAudioObjectPropertyScopeGlobal,
+                mElement: kAudioObjectPropertyElementMain
+            )
+            let isPlaying = AudioObjectGetPropertyData(objectID, &outAddr, 0, nil, &outSize, &isRunningOut) == noErr && isRunningOut != 0
+            return (objectID, pid, bundleID, isPlaying)
+        }
+    }
+
+    func translatePIDToProcessObject(_ pid: pid_t) -> AudioObjectID? {
+        var mutablePID = pid
+        var address = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyTranslatePIDToProcessObject,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var processObjectID = AudioObjectID(kAudioObjectUnknown)
+        var dataSize = UInt32(MemoryLayout<AudioObjectID>.size)
+        let qualifierSize = UInt32(MemoryLayout<pid_t>.size)
+        let status = withUnsafeMutablePointer(to: &mutablePID) { ptr in
+            AudioObjectGetPropertyData(
+                AudioObjectID(kAudioObjectSystemObject),
+                &address,
+                qualifierSize,
+                ptr,
+                &dataSize,
+                &processObjectID
+            )
+        }
+        guard status == noErr, processObjectID != AudioObjectID(kAudioObjectUnknown) else {
+            return nil
+        }
+        return processObjectID
+    }
+
+    func getDefaultDeviceID(selector: AudioObjectPropertySelector) -> AudioObjectID {
+        var deviceID = AudioObjectID(kAudioObjectUnknown)
+        var size = UInt32(MemoryLayout<AudioObjectID>.size)
+        var address = AudioObjectPropertyAddress(
+            mSelector: selector,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &address, 0, nil, &size, &deviceID)
+        return deviceID
+    }
+
+    func getStringProperty(_ objectID: AudioObjectID, selector: AudioObjectPropertySelector) -> String? {
+        var address = AudioObjectPropertyAddress(
+            mSelector: selector,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        guard AudioObjectHasProperty(objectID, &address) else { return nil }
+        var unmanagedRef: Unmanaged<CFString>?
+        var size = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
+        let status = AudioObjectGetPropertyData(objectID, &address, 0, nil, &size, &unmanagedRef)
+        guard status == noErr, let ref = unmanagedRef else { return nil }
+        return ref.takeRetainedValue() as String
+    }
+
+    func getChannelCount(_ deviceID: AudioObjectID, scope: AudioObjectPropertyScope) -> Int {
+        var address = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyStreamConfiguration,
+            mScope: scope,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var dataSize: UInt32 = 0
+        guard AudioObjectGetPropertyDataSize(deviceID, &address, 0, nil, &dataSize) == noErr,
+              dataSize > 0 else { return 0 }
+        let rawBuffer = UnsafeMutableRawPointer.allocate(byteCount: Int(dataSize), alignment: MemoryLayout<AudioBufferList>.alignment)
+        defer { rawBuffer.deallocate() }
+        guard AudioObjectGetPropertyData(deviceID, &address, 0, nil, &dataSize, rawBuffer) == noErr else { return 0 }
+        let bufferList = UnsafeMutableAudioBufferListPointer(rawBuffer.assumingMemoryBound(to: AudioBufferList.self))
+        return bufferList.reduce(0) { $0 + Int($1.mNumberChannels) }
+    }
+
+    func getNominalSampleRate(_ deviceID: AudioObjectID) -> Double {
+        var rate: Float64 = 48_000
+        var size = UInt32(MemoryLayout<Float64>.size)
+        var address = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyNominalSampleRate,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        AudioObjectGetPropertyData(deviceID, &address, 0, nil, &size, &rate)
+        return rate
+    }
+
+    func getTransportLabel(_ deviceID: AudioObjectID) -> String {
+        var transport: UInt32 = 0
+        var size = UInt32(MemoryLayout<UInt32>.size)
+        var address = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyTransportType,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        guard AudioObjectGetPropertyData(deviceID, &address, 0, nil, &size, &transport) == noErr else {
+            return "Audio"
+        }
+        switch transport {
+        case kAudioDeviceTransportTypeBuiltIn: return "Built-in"
+        case kAudioDeviceTransportTypeUSB: return "USB"
+        case kAudioDeviceTransportTypeBluetooth, kAudioDeviceTransportTypeBluetoothLE: return "Bluetooth"
+        case kAudioDeviceTransportTypeThunderbolt: return "Thunderbolt"
+        case kAudioDeviceTransportTypeDisplayPort: return "DisplayPort"
+        case kAudioDeviceTransportTypeHDMI: return "HDMI"
+        case kAudioDeviceTransportTypeAirPlay: return "AirPlay"
+        case kAudioDeviceTransportTypeVirtual: return "Virtual"
+        case kAudioDeviceTransportTypeAggregate: return "Aggregate"
+        default: return "Audio"
+        }
+    }
+}

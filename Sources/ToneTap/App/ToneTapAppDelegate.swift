@@ -1,0 +1,332 @@
+import AppKit
+import Combine
+import SwiftUI
+import ToneTapCore
+
+// MARK: - AppDelegate
+
+@MainActor
+final class ToneTapAppDelegate: NSObject, NSApplicationDelegate {
+    private let engine = AudioTapEngine()
+    private let popoverState = PopoverState()
+
+    private var statusItem: NSStatusItem?
+    private var mainPanel: ToneTapPanel?
+    private var sidePanel: ToneTapPanel?
+    private var mainHost: NSHostingView<ToneTapMainWindowView>?
+    private var sideHost: NSHostingView<ToneTapSideWindowView>?
+
+    private var mainAnchorTop: CGFloat = 0
+    private var mainAnchorRight: CGFloat = 0
+    private let mainCardWidth: CGFloat = 336
+    private let cardGap: CGFloat = 10
+    private let shadowPad: CGFloat = 18
+
+    private var isOpen: Bool = false
+    private var globalClickMonitor: Any?
+    private var localKeyMonitor: Any?
+    private var systemAppearanceObserver: NSObjectProtocol?
+    private var cancellables: Set<AnyCancellable> = []
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        if let button = item.button {
+            button.imagePosition = .imageLeading
+            button.target = self
+            button.action = #selector(togglePopover(_:))
+            button.sendAction(on: [.leftMouseUp, .rightMouseUp])
+        }
+        statusItem = item
+
+        let main = makeFloatingPanel()
+        let mainHosting = NSHostingView(rootView: ToneTapMainWindowView(engine: engine, state: popoverState))
+        mainHosting.wantsLayer = true
+        mainHosting.layer?.backgroundColor = NSColor.clear.cgColor
+        main.contentView = mainHosting
+        mainPanel = main
+        mainHost = mainHosting
+
+        let side = makeFloatingPanel()
+        let sideHosting = NSHostingView(rootView: ToneTapSideWindowView(engine: engine, state: popoverState))
+        sideHosting.wantsLayer = true
+        sideHosting.layer?.backgroundColor = NSColor.clear.cgColor
+        side.contentView = sideHosting
+        sidePanel = side
+        sideHost = sideHosting
+
+        applyAppearance(popoverState.themeOverride)
+        updateStatusItem()
+        bindState()
+
+        systemAppearanceObserver = DistributedNotificationCenter.default().addObserver(
+            forName: NSNotification.Name("AppleInterfaceThemeChangedNotification"),
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self, self.popoverState.themeOverride == "system" else { return }
+                self.applyAppearance("system")
+            }
+        }
+
+        localKeyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            guard event.keyCode == 53 else { return event }
+            let handled = MainActor.assumeIsolated { () -> Bool in
+                guard let self, self.isOpen else { return false }
+                if self.popoverState.drawer != .none {
+                    self.popoverState.drawer = .none
+                } else {
+                    self.closePanels()
+                }
+                return true
+            }
+            return handled ? nil : event
+        }
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        removeGlobalClickMonitor()
+        if let localKeyMonitor {
+            NSEvent.removeMonitor(localKeyMonitor)
+            self.localKeyMonitor = nil
+        }
+        if let systemAppearanceObserver {
+            DistributedNotificationCenter.default().removeObserver(systemAppearanceObserver)
+            self.systemAppearanceObserver = nil
+        }
+        engine.shutdownAllTaps()
+    }
+
+    private func makeFloatingPanel() -> ToneTapPanel {
+        let panel = ToneTapPanel(
+            contentRect: NSRect(x: 0, y: 0, width: 372, height: 420),
+            styleMask: [.borderless, .nonactivatingPanel],
+            backing: .buffered,
+            defer: true
+        )
+        // Keep the popover above normal windows but below system permission dialogs.
+        // .statusBar would cover the TCC System Audio Recording prompt while CoreAudio
+        // blocks the main thread waiting for the user to respond.
+        panel.level = .floating
+        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient]
+        panel.isOpaque = false
+        panel.backgroundColor = .clear
+        panel.hasShadow = false
+        panel.animationBehavior = .none
+        panel.isMovable = false
+        panel.hidesOnDeactivate = false
+        return panel
+    }
+
+    private func bindState() {
+        engine.$masterVolume
+            .combineLatest(engine.$masterMuted)
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _, _ in
+                self?.updateStatusItem()
+            }
+            .store(in: &cancellables)
+
+        popoverState.$themeOverride
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] mode in
+                self?.applyAppearance(mode)
+            }
+            .store(in: &cancellables)
+
+        popoverState.$drawer
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                DispatchQueue.main.async {
+                    self?.syncSidePanelVisibilityAndFrame()
+                }
+            }
+            .store(in: &cancellables)
+
+        popoverState.$showSystemDetails
+            .merge(with: popoverState.$showAllApps)
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                DispatchQueue.main.async {
+                    self?.updateMainPanelFrame()
+                    self?.syncSidePanelVisibilityAndFrame()
+                }
+            }
+            .store(in: &cancellables)
+
+        engine.$runningApps
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                DispatchQueue.main.async {
+                    self?.updateMainPanelFrame()
+                }
+            }
+            .store(in: &cancellables)
+
+        engine.$lastError
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                DispatchQueue.main.async {
+                    self?.updateMainPanelFrame()
+                }
+            }
+            .store(in: &cancellables)
+
+        engine.$showOnlyPlayingApps
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                DispatchQueue.main.async {
+                    self?.updateMainPanelFrame()
+                }
+            }
+            .store(in: &cancellables)
+
+        engine.$outputDevices
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                DispatchQueue.main.async {
+                    self?.syncSidePanelVisibilityAndFrame()
+                }
+            }
+            .store(in: &cancellables)
+    }
+
+    private func updateStatusItem() {
+        guard let button = statusItem?.button else { return }
+        let symbolName = engine.masterMuted ? "speaker.slash.fill" : "slider.horizontal.3"
+        let config = NSImage.SymbolConfiguration(pointSize: 12, weight: .medium)
+        button.image = NSImage(systemSymbolName: symbolName, accessibilityDescription: "ToneTap")?
+            .withSymbolConfiguration(config)
+        let title = engine.masterMuted ? " Muted" : " \(Int((engine.masterVolume * 100).rounded()))%"
+        button.attributedTitle = NSAttributedString(
+            string: title,
+            attributes: [.font: NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .medium)]
+        )
+    }
+
+    private func applyAppearance(_ mode: String) {
+        let appearance: NSAppearance?
+        if mode == "dark" {
+            appearance = NSAppearance(named: .darkAqua)
+        } else if mode == "light" {
+            appearance = NSAppearance(named: .aqua)
+        } else {
+            // Resolve the current system appearance explicitly. Leaving the panels'
+            // appearance as nil after an override does not reliably refresh SwiftUI's
+            // colorScheme environment, which made the "System" theme button a no-op.
+            let systemIsDark = NSApp.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+            appearance = NSAppearance(named: systemIsDark ? .darkAqua : .aqua)
+        }
+        mainPanel?.appearance = appearance
+        sidePanel?.appearance = appearance
+    }
+
+    @objc private func togglePopover(_ sender: Any?) {
+        if isOpen {
+            closePanels()
+        } else {
+            openPanels()
+        }
+    }
+
+    private func openPanels() {
+        guard let mainPanel, let button = statusItem?.button, let buttonWindow = button.window else { return }
+
+        let buttonRectInWindow = button.convert(button.bounds, to: nil)
+        let buttonScreenRect = buttonWindow.convertToScreen(buttonRectInWindow)
+        let screen = buttonWindow.screen ?? NSScreen.main ?? NSScreen.screens.first
+        let visibleFrame = screen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+
+        // Anchor the main 336px card's top-right edge cleanly beneath the menu bar icon.
+        // Because the side panel is a separate NSPanel, this anchor NEVER shifts when apps or tabs open.
+        mainAnchorTop = min(buttonScreenRect.minY - 6, visibleFrame.maxY - 6)
+        var rightEdge = min(buttonScreenRect.maxX, visibleFrame.maxX - 8)
+        rightEdge = max(rightEdge, visibleFrame.minX + mainCardWidth + 8)
+        mainAnchorRight = rightEdge
+
+        isOpen = true
+        applyAppearance(popoverState.themeOverride)
+        updateMainPanelFrame()
+        mainPanel.makeKeyAndOrderFront(nil)
+        NSApp.activate()
+        syncSidePanelVisibilityAndFrame()
+        installGlobalClickMonitor()
+    }
+
+    private func closePanels() {
+        isOpen = false
+        removeGlobalClickMonitor()
+        sidePanel?.orderOut(nil)
+        mainPanel?.orderOut(nil)
+        popoverState.drawer = .none
+    }
+
+    private func updateMainPanelFrame() {
+        guard isOpen, let mainPanel, let mainHost else { return }
+        mainHost.layoutSubtreeIfNeeded()
+        let fitting = mainHost.fittingSize
+        let panelW = mainCardWidth + shadowPad * 2
+        let panelH = max(200, ceil(fitting.height))
+        let screenMinY = (mainPanel.screen ?? NSScreen.main ?? NSScreen.screens.first)?.visibleFrame.minY ?? 0
+
+        let originX = mainAnchorRight + shadowPad - panelW
+        let originY = max(screenMinY + 4, (mainAnchorTop + shadowPad) - panelH)
+        let nextFrame = NSRect(x: originX, y: originY, width: panelW, height: panelH)
+        if mainPanel.frame != nextFrame {
+            mainPanel.setFrame(nextFrame, display: true, animate: false)
+        }
+    }
+
+    private func syncSidePanelVisibilityAndFrame() {
+        guard isOpen, let sidePanel, let sideHost, let mainPanel else {
+            self.sidePanel?.orderOut(nil)
+            return
+        }
+        guard popoverState.drawer != .none else {
+            sidePanel.orderOut(nil)
+            return
+        }
+
+        sideHost.layoutSubtreeIfNeeded()
+        let fitting = sideHost.fittingSize
+        let cardW = popoverState.sidePanelWidth
+        let panelW = cardW + shadowPad * 2
+        let panelH = max(140, ceil(fitting.height))
+
+        let screenVisible = (mainPanel.screen ?? NSScreen.main ?? NSScreen.screens.first)?.visibleFrame
+            ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+        let mainCardVisibleLeft = mainPanel.frame.minX + shadowPad
+        let mainCardVisibleRight = mainPanel.frame.maxX - shadowPad
+
+        // Prefer opening immediately to the LEFT of the stationary main panel.
+        // Only flip to the right if the status icon is near the far-left edge of the screen.
+        var sideVisibleRight = mainCardVisibleLeft - cardGap
+        if sideVisibleRight - cardW < screenVisible.minX + 8 {
+            let sideVisibleLeft = mainCardVisibleRight + cardGap
+            sideVisibleRight = min(sideVisibleLeft + cardW, screenVisible.maxX - 8)
+        }
+
+        let originX = sideVisibleRight + shadowPad - panelW
+        let originY = max(screenVisible.minY + 4, (mainAnchorTop + shadowPad) - panelH)
+        sidePanel.setFrame(NSRect(x: originX, y: originY, width: panelW, height: panelH), display: true, animate: false)
+        if !sidePanel.isVisible {
+            sidePanel.orderFront(nil)
+        }
+    }
+
+    private func installGlobalClickMonitor() {
+        removeGlobalClickMonitor()
+        globalClickMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.closePanels()
+            }
+        }
+    }
+
+    private func removeGlobalClickMonitor() {
+        if let globalClickMonitor {
+            NSEvent.removeMonitor(globalClickMonitor)
+            self.globalClickMonitor = nil
+        }
+    }
+}
