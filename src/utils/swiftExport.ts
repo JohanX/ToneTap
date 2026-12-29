@@ -57,6 +57,7 @@ let package = Package(
   const audioTapEngine = `import AppKit
 import AudioToolbox
 import CoreAudio
+import Darwin
 import Foundation
 import OSLog
 
@@ -91,7 +92,7 @@ public struct RunningAudioApp: Identifiable {
     public let pid: pid_t
     public let displayName: String
     public let icon: NSImage?
-    public let processObjectID: AudioObjectID
+    public var processObjectID: AudioObjectID
     public var isPlayingAudio: Bool
 }
 
@@ -395,7 +396,7 @@ public final class AudioTapEngine: ObservableObject {
             byBundle[bundleID] = RunningAudioApp(
                 bundleID: bundleID,
                 pid: app.processIdentifier,
-                displayName: app.localizedName ?? bundleID,
+                displayName: cleanDisplayName(app.localizedName ?? friendlyNameFromBundleID(bundleID)),
                 icon: app.icon,
                 processObjectID: processObjectID,
                 isPlayingAudio: isPlaying
@@ -403,12 +404,47 @@ public final class AudioTapEngine: ObservableObject {
         }
 
         for proc in audioProcesses where proc.isPlaying && proc.pid != myPID {
-            guard let bundleID = proc.bundleID, !bundleID.isEmpty, byBundle[bundleID] == nil else { continue }
+            // Skip if this exact PID or bundle ID is already attached to a regular app.
+            if let existingKey = byBundle.first(where: { $0.value.pid == proc.pid || $0.value.processObjectID == proc.objectID })?.key {
+                byBundle[existingKey]?.isPlayingAudio = true
+                byBundle[existingKey]?.processObjectID = proc.objectID
+                continue
+            }
+
+            if let bundleID = proc.bundleID, !bundleID.isEmpty, var existing = byBundle[bundleID] {
+                existing.isPlayingAudio = true
+                existing.processObjectID = proc.objectID
+                byBundle[bundleID] = existing
+                continue
+            }
+
+            // Resolve helper/sub-process (e.g. Chrome PWA "helper", Electron Helper, WebKit)
+            // back to its owning app name, bundle ID, and icon (just like SoundSource).
+            if let owner = resolveOwningApplication(forPID: proc.pid, bundleID: proc.bundleID, regularByBundle: byBundle) {
+                if var existing = byBundle[owner.bundleID] {
+                    existing.isPlayingAudio = true
+                    existing.processObjectID = proc.objectID
+                    byBundle[owner.bundleID] = existing
+                } else {
+                    byBundle[owner.bundleID] = RunningAudioApp(
+                        bundleID: owner.bundleID,
+                        pid: owner.pid,
+                        displayName: owner.displayName,
+                        icon: owner.icon,
+                        processObjectID: proc.objectID,
+                        isPlayingAudio: true
+                    )
+                }
+                continue
+            }
+
+            let rawBundle = proc.bundleID ?? "pid.\\(proc.pid)"
             let running = NSRunningApplication(processIdentifier: proc.pid)
-            byBundle[bundleID] = RunningAudioApp(
-                bundleID: bundleID,
+            let fallbackName = cleanDisplayName(running?.localizedName ?? friendlyNameFromBundleID(rawBundle))
+            byBundle[rawBundle] = RunningAudioApp(
+                bundleID: rawBundle,
                 pid: proc.pid,
-                displayName: running?.localizedName ?? bundleID.components(separatedBy: ".").last ?? bundleID,
+                displayName: fallbackName,
                 icon: running?.icon,
                 processObjectID: proc.objectID,
                 isPlayingAudio: true
@@ -432,6 +468,167 @@ public final class AudioTapEngine: ObservableObject {
         for bundleID in Array(activeTaps.keys) where !liveBundleIDs.contains(bundleID) {
             stopTap(for: bundleID)
         }
+    }
+
+    // MARK: - Helper & Sub-Process App Attribution (Matches SoundSource)
+
+    private struct ResolvedOwner {
+        let bundleID: String
+        let pid: pid_t
+        let displayName: String
+        let icon: NSImage?
+    }
+
+    private func resolveOwningApplication(
+        forPID pid: pid_t,
+        bundleID: String?,
+        regularByBundle: [String: RunningAudioApp]
+    ) -> ResolvedOwner? {
+        // 1. Walk up the parent PID chain to find the nearest regular GUI app (e.g. YouTube Music PWA, Chrome, Discord).
+        var visited = Set<pid_t>()
+        var currentPID = pid
+        for _ in 0..<6 {
+            guard currentPID > 1, visited.insert(currentPID).inserted else { break }
+            if currentPID != pid,
+               let ancestor = NSRunningApplication(processIdentifier: currentPID),
+               ancestor.activationPolicy == .regular,
+               let ancBundle = ancestor.bundleIdentifier,
+               !ancBundle.isEmpty,
+               ancBundle != Bundle.main.bundleIdentifier {
+                return ResolvedOwner(
+                    bundleID: ancBundle,
+                    pid: ancestor.processIdentifier,
+                    displayName: cleanDisplayName(ancestor.localizedName ?? friendlyNameFromBundleID(ancBundle)),
+                    icon: ancestor.icon
+                )
+            }
+            guard let nextParent = parentPID(of: currentPID) else { break }
+            currentPID = nextParent
+        }
+
+        // 2. Match helper bundle ID suffixes (e.g. "com.google.Chrome.helper.audio" -> "com.google.Chrome").
+        if let bundleID, !bundleID.isEmpty {
+            for candidate in parentBundleIDCandidates(from: bundleID) {
+                if let match = regularByBundle[candidate] {
+                    return ResolvedOwner(
+                        bundleID: match.bundleID,
+                        pid: match.pid,
+                        displayName: match.displayName,
+                        icon: match.icon
+                    )
+                }
+                if let running = NSRunningApplication.runningApplications(withBundleIdentifier: candidate).first(where: { $0.activationPolicy == .regular }) {
+                    return ResolvedOwner(
+                        bundleID: candidate,
+                        pid: running.processIdentifier,
+                        displayName: cleanDisplayName(running.localizedName ?? friendlyNameFromBundleID(candidate)),
+                        icon: running.icon
+                    )
+                }
+            }
+        }
+
+        // 3. Walk the executable/bundle path to its outermost enclosing ".app" bundle.
+        let running = NSRunningApplication(processIdentifier: pid)
+        let bundlePath = running?.bundleURL?.path ?? executablePath(of: pid)
+        if let bundlePath, let outerAppURL = outermostAppBundleURL(fromPath: bundlePath) {
+            let bundle = Bundle(url: outerAppURL)
+            let outerBundleID = bundle?.bundleIdentifier ?? bundleID ?? "app.\\(outerAppURL.lastPathComponent)"
+            let infoDict = bundle?.infoDictionary
+            let rawName = (infoDict?["CFBundleDisplayName"] as? String)
+                ?? (infoDict?["CFBundleName"] as? String)
+                ?? outerAppURL.deletingPathExtension().lastPathComponent
+            let cleanName = cleanDisplayName(rawName)
+            let icon = NSWorkspace.shared.icon(forFile: outerAppURL.path)
+            return ResolvedOwner(
+                bundleID: outerBundleID,
+                pid: pid,
+                displayName: cleanName,
+                icon: icon
+            )
+        }
+
+        return nil
+    }
+
+    private func parentPID(of pid: pid_t) -> pid_t? {
+        var info = proc_bsdinfo()
+        let expected = Int32(MemoryLayout<proc_bsdinfo>.size)
+        let bytes = proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, expected)
+        guard bytes == expected, info.pbi_ppid > 1 else { return nil }
+        return pid_t(info.pbi_ppid)
+    }
+
+    private func executablePath(of pid: pid_t) -> String? {
+        var buffer = [CChar](repeating: 0, count: Int(MAXPATHLEN) * 4)
+        let len = proc_pidpath(pid, &buffer, UInt32(buffer.count))
+        guard len > 0 else { return nil }
+        return String(decoding: buffer.prefix(Int(len)).map { UInt8(bitPattern: $0) }, as: UTF8.self)
+    }
+
+    private func outermostAppBundleURL(fromPath path: String) -> URL? {
+        let components = URL(fileURLWithPath: path).pathComponents
+        var prefix: [String] = []
+        for comp in components {
+            prefix.append(comp)
+            if comp.lowercased().hasSuffix(".app") {
+                return NSURL.fileURL(withPathComponents: prefix)
+            }
+        }
+        return nil
+    }
+
+    private func parentBundleIDCandidates(from bundleID: String) -> [String] {
+        let helperSegments: Set<String> = [
+            "helper", "renderer", "gpu", "plugin", "audio", "alerts",
+            "webcontent", "networking", "graphics", "crashpad", "service", "xpc"
+        ]
+        var parts = bundleID.split(separator: ".").map(String.init)
+        var candidates: [String] = []
+        while parts.count > 2 {
+            let last = parts[parts.count - 1].lowercased()
+            if helperSegments.contains(last) || last.hasPrefix("helper") {
+                parts.removeLast()
+                candidates.append(parts.joined(separator: "."))
+            } else {
+                break
+            }
+        }
+        return candidates
+    }
+
+    private func cleanDisplayName(_ name: String) -> String {
+        let suffixes = [
+            " Helper (Renderer)",
+            " Helper (Plugin)",
+            " Helper (GPU)",
+            " Helper (Audio)",
+            " Helper (Alerts)",
+            " Helper",
+            " Web Content",
+            " Networking"
+        ]
+        var result = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        for suffix in suffixes {
+            if result.lowercased().hasSuffix(suffix.lowercased()), result.count > suffix.count {
+                result = String(result.dropLast(suffix.count)).trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+        }
+        return result.isEmpty ? name : result
+    }
+
+    private func friendlyNameFromBundleID(_ bundleID: String) -> String {
+        let skip: Set<String> = [
+            "helper", "renderer", "gpu", "plugin", "audio", "alerts",
+            "webcontent", "networking", "app", "com", "org", "net"
+        ]
+        let parts = bundleID.split(separator: ".").map(String.init)
+        for part in parts.reversed() {
+            if !skip.contains(part.lowercased()) {
+                return part
+            }
+        }
+        return parts.last ?? bundleID
     }
 
     // MARK: - System Output & Input Volume, Balance, External USB Software Volume
@@ -3688,8 +3885,9 @@ echo "Note: Grant System Audio Recording permission when prompted."
 Native Swift 6 menu bar application matching ToneTap's compact frosted-glass design with zero kernel extensions.
 
 ## What It Does
-- **Compact Glass Menu Bar UI**: Matches the web preview—slim custom faders, live 8-segment LED level meters, dark/light toggle, global L/R balance with center detent, and an attached left side panel that slides open on demand.
-- **Live Running App Detection**: Automatically discovers real running applications via \`NSWorkspace\` and CoreAudio's \`kAudioHardwarePropertyProcessObjectList\`, showing real app icons.
+- **Dual Transparent Floating Panels**: Native \`NSStatusItem\` managing two independent borderless \`NSPanel\` windows—no outer system backdrop rectangle, and the \`336px\` main card stays pinned beneath the menu bar icon whenever an app, **Interfaces**, or **System** panel opens to its left.
+- **Matching Frosted-Glass UI**: Slim custom faders with unity/center detents and double-click reset, live 8-segment LED level meters, Dark / Light / System theme toggle with synced \`NSWindow.appearance\`, global L/R balance, and \`Esc\` / click-outside dismissal.
+- **Live Running App Detection & Attribution**: Automatically discovers real running apps via \`NSWorkspace\` and CoreAudio's \`kAudioHardwarePropertyProcessObjectList\`, and resolves helper/sub-process audio streams (such as Chrome PWAs, Electron helpers, and WebKit) back to their owning app name and icon.
 - **Live CoreAudio Devices**: Lists connected output & input devices (including external USB interfaces like **M-Audio AIR 192|4** and **Focusrite Scarlett 2i2**), detecting hardware volume support automatically.
 - **Per-App Routing & 10-Band EQ**: Click any app to open its side panel with streamlined Routing & Preset dropdowns, an interactive SwiftUI \`Canvas\` frequency response curve, 11 vertical faders (\`Pre\` + \`32\`–\`16k\`), High-Pass Filter, App Pan, Overdrive (400%), Magic Boost, and custom presets.
 

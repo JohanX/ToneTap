@@ -170,6 +170,10 @@ test('generateSwiftPackageFiles targets macOS 26.0+ with live app/device discove
   assert.ok(tap.content.includes('Self.makeRealtimeIOBlock(processor: processor)'));
   assert.ok(!tap.content.includes('AudioDeviceCreateIOProcIDWithBlock(&procID, aggID, nil) {'));
   assert.ok(!tap.content.includes('AudioDeviceCreateIOProcIDWithBlock(&ioProcID, aggregateID, nil) {'));
+  assert.ok(tap.content.includes('resolveOwningApplication'));
+  assert.ok(tap.content.includes('proc_pidinfo'));
+  assert.ok(tap.content.includes('outermostAppBundleURL'));
+  assert.ok(tap.content.includes('cleanDisplayName'));
   assert.ok(!tap.content.includes('com.spotify.client'));
 
   const eq = files.find((f) => f.filename === 'EQProcessor.swift')!;
