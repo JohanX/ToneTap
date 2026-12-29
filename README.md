@@ -12,6 +12,21 @@ A native Swift 6 menu bar audio controller for **macOS 26+**, built as a SoundSo
 - **Themes**: Dark, Light, and System appearance, with live updates when macOS appearance changes.
 - **Persistence**: App settings, custom presets, software-volume overrides, master state, and theme are stored in `UserDefaults`.
 
+## Screenshots
+
+Captured from the running macOS app.
+
+| Dark | Light |
+| --- | --- |
+| ![Main popover in dark mode](docs/screenshots/main-dark.jpg) | ![Main popover in light mode](docs/screenshots/main-light.jpg) |
+| ![Per-app routing and 10-band EQ in dark mode](docs/screenshots/app-eq-dark.jpg) | ![Per-app routing and 10-band EQ in light mode](docs/screenshots/app-eq-light.jpg) |
+
+![Cycling through the built-in EQ presets](docs/screenshots/eq-presets.gif)
+
+| Interfaces | System |
+| --- | --- |
+| ![Interfaces panel](docs/screenshots/interfaces-dark.jpg) | ![System panel](docs/screenshots/system-dark.jpg) |
+
 ## Requirements
 
 - macOS 26.0 or later (Apple Silicon)
@@ -61,6 +76,7 @@ ToneTap/
 │       └── UI/
 │           └── Controls/
 ├── Tests/ToneTapCoreTests/
+├── docs/screenshots/                   # README screenshots captured from the app
 ├── Packaging/Info.plist
 ├── Scripts/test.sh
 └── build-app.sh
