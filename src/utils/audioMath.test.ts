@@ -144,24 +144,42 @@ test('global balance math and external USB software volume detection work accura
   assert.equal(deviceUsesSoftwareVolume(speakers), false);
 });
 
-test('generateSwiftPackageFiles targets macOS 27.0 with software volume fallback and global balance', () => {
+test('generateSwiftPackageFiles targets macOS 26.0+ with live app/device discovery and real process taps', () => {
   const files = generateSwiftPackageFiles(DEFAULT_APPS, DEFAULT_DEVICES, BUILT_IN_PRESETS);
-  assert.equal(files.length, 5);
+  assert.equal(files.length, 7);
   const pkg = files.find((f) => f.filename === 'Package.swift')!;
-  assert.ok(pkg.content.includes('.macOS("27.0")'));
+  assert.ok(pkg.content.includes('.macOS("26.0")'));
+  assert.ok(pkg.content.includes('swift-tools-version: 6.0'));
 
   const tap = files.find((f) => f.filename === 'AudioTapEngine.swift')!;
   assert.ok(tap.content.includes('AudioHardwareCreateProcessTap'));
   assert.ok(tap.content.includes('deviceSupportsHardwareVolume'));
+  assert.ok(tap.content.includes('AudioObjectIsPropertySettable'));
   assert.ok(tap.content.includes('startGlobalSoftwareVolumeTap'));
-  assert.ok(tap.content.includes('M-Audio AIR 192|4'));
+  assert.ok(tap.content.includes('kAudioHardwarePropertyProcessObjectList'));
+  assert.ok(tap.content.includes('kAudioHardwarePropertyDevices'));
+  assert.ok(tap.content.includes('NSWorkspace.shared.runningApplications'));
   assert.ok(tap.content.includes('setMasterBalance'));
+  assert.ok(tap.content.includes('nonisolated(unsafe) private var pollTask'));
+  assert.ok(!tap.content.includes('com.spotify.client'));
 
   const eq = files.find((f) => f.filename === 'EQProcessor.swift')!;
   assert.ok(eq.content.includes('vDSP_biquad'));
   assert.ok(eq.content.includes('setBalance'));
+  assert.ok(eq.content.includes('highPassCoefficients'));
+  assert.ok(eq.content.includes('os_unfair_lock_trylock'));
 
   const appFile = files.find((f) => f.filename === 'ToneTapApp.swift')!;
-  assert.ok(appFile.content.includes('com.spotify.client'));
   assert.ok(appFile.content.includes('MenuBarExtra'));
+  assert.ok(appFile.content.includes('displayedApps'));
+  assert.ok(appFile.content.includes('Global Balance'));
+  assert.ok(!appFile.content.includes('com.spotify.client'));
+  assert.ok(!appFile.content.includes('studio-monitors'));
+
+  const plist = files.find((f) => f.filename === 'Info.plist')!;
+  assert.ok(plist.content.includes('NSAudioCaptureUsageDescription'));
+  assert.ok(plist.content.includes('<string>26.0</string>'));
+
+  const buildScript = files.find((f) => f.filename === 'build-app.sh')!;
+  assert.ok(buildScript.content.includes('codesign --force --deep --sign -'));
 });

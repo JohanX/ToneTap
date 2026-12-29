@@ -252,13 +252,14 @@ export function SoundSourcePopover({
       scriptParts.push(`cat << '${marker}' > "ToneTap/${file.path}"\n${file.content}\n${marker}`);
     }
     scriptParts.push(
-      'echo "ToneTap macOS 27+ project created in ./ToneTap. Run: cd ToneTap && swift run"',
+      'chmod +x ToneTap/build-app.sh',
+      'echo "ToneTap macOS 26+/27+ project created in ./ToneTap. Run: cd ToneTap && bash build-app.sh && open ToneTap.app"',
     );
     const blob = new Blob([scriptParts.join('\n\n') + '\n'], { type: 'text/x-shellscript' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = 'create-tonetap-macos27.sh';
+    a.download = 'create-tonetap-macos.sh';
     a.click();
     URL.revokeObjectURL(url);
   };
@@ -280,7 +281,7 @@ export function SoundSourcePopover({
               ? `${selectedApp.name} routing and equalizer`
               : drawer === 'devices'
                 ? 'Audio interfaces and virtual buses'
-                : 'macOS 27 companion package'
+                : 'macOS 26+ companion package'
           }
           className={`w-[calc(100vw-24px)] ${
             drawer === 'app' ? 'lg:w-[480px]' : 'lg:w-[520px]'
@@ -307,7 +308,7 @@ export function SoundSourcePopover({
               </div>
             ) : (
               <h2 className="text-[13.5px] font-semibold">
-                {drawer === 'devices' ? 'Audio Interfaces & Buses' : 'macOS 27+ Companion'}
+                {drawer === 'devices' ? 'Audio Interfaces & Buses' : 'macOS 26+ / 27+ Companion'}
               </h2>
             )}
 
@@ -896,7 +897,7 @@ export function SoundSourcePopover({
               <div className="p-4 space-y-4">
                 <div className="flex items-start justify-between gap-2">
                   <p className="text-[12px] text-slate-500 dark:text-slate-400">
-                    Swift 6 package with <span className="font-mono text-[11px]">AudioHardwareCreateProcessTap</span>, external USB software volume fallback (M-Audio AIR 192|4), and global L/R balance.
+                    Swift 6 package for <strong>macOS 26+ & 27+</strong> with live running-app detection, CoreAudio devices, <span className="font-mono text-[11px]">AudioHardwareCreateProcessTap</span>, external USB software volume (M-Audio AIR 192|4), and global L/R balance.
                   </p>
                   <button
                     type="button"
@@ -1453,7 +1454,7 @@ export function SoundSourcePopover({
             }`}
           >
             <Code2 className="h-3.5 w-3.5" />
-            <span>macOS 27</span>
+            <span>macOS 26+</span>
           </button>
         </div>
       </div>

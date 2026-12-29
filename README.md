@@ -1,13 +1,13 @@
 # ToneTap
 
-A compact menu bar audio controller designed as a SoundSource-style replacement for **macOS 27+**. ToneTap provides per-application volume, output routing, a 10-band equalizer with custom presets, global L/R balance, and software-volume control for external USB audio interfaces that do not expose native macOS volume controls (such as the **M-Audio AIR 192|4** and **Focusrite Scarlett 2i2**).
+A compact menu bar audio controller designed as a SoundSource-style replacement for **macOS 26+ & 27+**. ToneTap provides per-application volume, output routing, a 10-band equalizer with custom presets, global L/R balance, and software-volume control for external USB audio interfaces that do not expose native macOS volume controls (such as the **M-Audio AIR 192|4** and **Focusrite Scarlett 2i2**).
 
 This repository contains two parts:
 
-1. **Interactive Web Menu Bar App** — A compact React + TypeScript + Web Audio interface that lets you configure apps, audition EQ curves and stereo balance live in the browser, manage interfaces/virtual buses, and persist settings in `localStorage`.
-2. **Exportable macOS 27+ Swift 6 Companion Package** — Generated directly from your current app layout via the **macOS 27** drawer, targeting CoreAudio Process Taps (`AudioHardwareCreateProcessTap`) so you can compile and run native system-wide audio control on a Mac.
+1. **Interactive Web Menu Bar App** — A compact React + TypeScript + Web Audio interface for previewing layouts, auditioning EQ curves and stereo balance live in the browser, managing virtual buses, and persisting settings in `localStorage`.
+2. **Exportable macOS 26+ & 27+ Swift 6 App** — Generated from the **macOS 26+** drawer, targeting CoreAudio Process Taps (`AudioHardwareCreateProcessTap`) with **automatic live discovery of running apps and connected audio devices**, so you can compile and run native system-wide audio control on a Mac.
 
-> **Important:** A web browser cannot intercept system-wide macOS audio or create native `.dmg` installers. In the browser, ToneTap simulates routing, EQ, overdrive, and software attenuation using the Web Audio API. To control real macOS apps and external USB interfaces system-wide, export the Swift 6 package from the **macOS 27** panel and build it on a Mac running macOS 27+.
+> **Important:** A web browser cannot intercept system-wide macOS audio or create native `.dmg` installers. In the browser, ToneTap simulates routing, EQ, overdrive, and software attenuation using the Web Audio API with sample apps. To control your real running macOS apps and external USB interfaces system-wide, export the Swift 6 package from the **macOS 26+** panel and run `bash build-app.sh` on a Mac running macOS 26+ or 27+.
 
 ---
 
@@ -38,12 +38,13 @@ Clicking any application in the list opens its unified side panel containing bot
 - Toggle **Software volume override** per device and set the default system output.
 - Create custom **Virtual Output Buses** (e.g., `Stream Mix 2ch` / multi-channel).
 
-### macOS 27+ Swift 6 Package Exporter
-Inside the **macOS 27** drawer, you can inspect, copy, download individual files, or download a bootstrap shell script that generates a complete Swift Package Manager project pre-populated with your configured apps, devices, and EQ presets:
-- `Package.swift`
-- `Sources/ToneTap/AudioTapEngine.swift` — Includes `deviceSupportsHardwareVolume(_:)`, `setMasterVolume(...)`, `setMasterBalance(_:)`, and `startGlobalSoftwareVolumeTap(...)` using `CATapDescription(stereoGlobalTapButExcludeProcesses: [])` for external USB interfaces without native hardware volume.
-- `Sources/ToneTap/EQProcessor.swift` — 10-band biquad EQ and stereo balance gain processing.
-- `Sources/ToneTap/ToneTapApp.swift` — SwiftUI menu bar app entry point.
+### macOS 26+ & 27+ Swift 6 Package Exporter
+Inside the **macOS 26+** drawer, you can inspect, copy, download individual files, or download a bootstrap shell script (`create-tonetap-macos.sh`) that generates a complete Swift Package Manager project pre-populated with your EQ presets:
+- `Package.swift` — Targets `.macOS("26.0")` (compatible with macOS 26 and 27+).
+- `Sources/ToneTap/AudioTapEngine.swift` — Live discovery of **real running apps** (`NSWorkspace` + `kAudioHardwarePropertyProcessObjectList`) and **real connected CoreAudio output devices** (`kAudioHardwarePropertyDevices`), with per-app Process Taps, `deviceSupportsHardwareVolume(_:)`, `setMasterVolume(...)`, `setMasterBalance(_:)`, and `startGlobalSoftwareVolumeTap(...)` (excluding ToneTap's own PID to prevent feedback).
+- `Sources/ToneTap/EQProcessor.swift` — Real-time safe 10-band biquad EQ, High-Pass Filter, preamp, and stereo balance gain processing supporting both interleaved and non-interleaved stereo buffers.
+- `Sources/ToneTap/ToneTapApp.swift` — Native SwiftUI menu bar app showing real app icons, system output volume, global L/R balance, and expandable per-app Routing & 10-band EQ dropdowns.
+- `Info.plist` & `build-app.sh` — Packages and ad-hoc signs `ToneTap.app` with `NSAudioCaptureUsageDescription` so macOS grants System Audio Recording permission.
 - `README.md` — Native macOS build instructions.
 
 ---
@@ -60,16 +61,16 @@ src/
 │   ├── EqCurve.tsx            # Interactive SVG 10-band frequency response curve & spectrum overlay
 │   ├── FaderSlider.tsx        # Precision horizontal volume, HPF, and pan slider
 │   ├── LevelMeter.tsx         # Live per-app segmented level meter
-│   ├── AddAppModal.tsx        # Modal to add apps to the mixer list
+│   ├── AddAppModal.tsx        # Modal to add apps to the web mixer preview
 │   └── AppGlyph.tsx           # App icon glyph component
 ├── data/
-│   └── defaults.ts            # Default devices (incl. M-Audio AIR 192|4), built-in presets, sample apps
+│   └── defaults.ts            # Demo devices/apps for the browser preview + built-in EQ presets
 ├── types/
 │   └── audio.ts               # Shared TypeScript interfaces for apps, devices, presets, and system state
 ├── utils/
 │   ├── audioMath.ts           # Pure DSP/dB/balance/EQ math & validation helpers
 │   ├── audioMath.test.ts      # Unit tests (node:test via tsx)
-│   └── swiftExport.ts         # Generates the macOS 27+ Swift 6 / CoreAudio Process Tap package
+│   └── swiftExport.ts         # Generates the macOS 26+/27+ Swift 6 / CoreAudio Process Tap package
 ├── App.tsx                    # Root state, localStorage persistence, migration, and audio engine sync
 └── index.css                  # Tailwind CSS v4 styling, theme variables, and custom fader rules
 ```
@@ -103,17 +104,18 @@ Open `http://localhost:3000` in your browser.
 
 ---
 
-## Building the Native macOS 27+ Companion
+## Building the Native macOS 26+ / 27+ App
 
-1. Open ToneTap in your browser and click **macOS 27** at the bottom of the popover.
-2. Download the bootstrap script (or copy the individual Swift files).
-3. On a Mac running macOS 27+ with Xcode / Swift 6 installed:
+1. Open ToneTap in your browser and click **macOS 26+** at the bottom of the popover.
+2. Download the bootstrap script (`create-tonetap-macos.sh`) or copy the individual files.
+3. On a Mac running macOS 26+ or 27+ with Xcode / Swift 6 installed:
    ```bash
-   bash create-tonetap-macos27.sh
+   bash create-tonetap-macos.sh
    cd ToneTap
-   swift run
+   bash build-app.sh
+   open ToneTap.app
    ```
-4. Grant System Audio Recording permission when prompted so CoreAudio Process Taps can intercept per-app audio and apply software volume/balance to external USB interfaces.
+4. Grant **System Audio Recording** permission when prompted so CoreAudio Process Taps can intercept running apps and apply software volume/balance to external USB interfaces.
 
 ---
 

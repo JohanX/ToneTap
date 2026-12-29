@@ -56,7 +56,7 @@ export function MenuBar({
 
         <nav className="hidden md:flex items-center gap-4 text-[12px] text-slate-600 dark:text-slate-300" aria-label="Application menu">
           <span className="font-medium text-slate-900 dark:text-white whitespace-nowrap shrink-0">
-            macOS 27
+            macOS 26+
           </span>
           <span className="text-slate-400 dark:text-slate-600" aria-hidden="true">·</span>
           <span className="whitespace-nowrap shrink-0 tabular-nums">
