@@ -183,6 +183,9 @@ test('generateSwiftPackageFiles targets macOS 26.0+ with live app/device discove
   assert.ok(appFile.content.includes('ToneTapAppDelegate'));
   assert.ok(appFile.content.includes('NSStatusBar.system.statusItem'));
   assert.ok(appFile.content.includes('NSPanel'));
+  // Regression: panels must stay below system TCC permission dialogs.
+  assert.ok(appFile.content.includes('panel.level = .floating'));
+  assert.ok(!appFile.content.includes('panel.level = .statusBar'));
   assert.ok(appFile.content.includes('blendingMode: .behindWindow'));
   assert.ok(!appFile.content.includes('MenuBarExtra'));
   assert.ok(appFile.content.includes('displayedApps'));

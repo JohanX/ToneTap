@@ -1770,7 +1770,10 @@ final class ToneTapAppDelegate: NSObject, NSApplicationDelegate {
             backing: .buffered,
             defer: true
         )
-        panel.level = .statusBar
+        // Keep the popover above normal windows but below system permission dialogs.
+        // .statusBar would cover the TCC System Audio Recording prompt while CoreAudio
+        // blocks the main thread waiting for the user to respond.
+        panel.level = .floating
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient]
         panel.isOpaque = false
         panel.backgroundColor = .clear
