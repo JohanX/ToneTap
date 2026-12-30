@@ -10,86 +10,127 @@ import OSLog
 extension AudioTapEngine {
     // MARK: - Per-App Tap Lifecycle
 
-    func effectivePreamp(for s: AppAudioSettings) -> Float {
-        s.preampDB + (s.magicBoost ? 2.5 : 0.0)
+    func resolvedProcessObjectIDs(for app: RunningAudioApp) -> [AudioObjectID] {
+        ProcessObjectResolution.resolve(
+            candidateIDs: app.processObjectIDs,
+            isAlive: { [weak self] objectID in
+                self?.isProcessObjectAlive(objectID) ?? false
+            },
+            fallback: { [weak self] in
+                self?.translatePIDToProcessObject(app.pid)
+            }
+        )
     }
 
     func reconcileTap(for app: RunningAudioApp) {
         let s = settings(for: app.bundleID)
+        let existing = activeTaps[app.bundleID]
+        let processIDs = resolvedProcessObjectIDs(for: app)
+        let targetUID = TapTargetResolver.targetDeviceUID(
+            preferredOutputUID: s.preferredOutputUID,
+            availableDeviceUIDs: outputDevices.map(\.uid),
+            defaultOutputUID: defaultOutputDevice?.uid
+        )
 
-        if s.isUnityPassThrough {
-            stopTap(for: app.bundleID)
-            return
-        }
+        let action = TapTargetResolver.action(
+            isAppPresent: true,
+            isUnityPassThrough: s.isUnityPassThrough,
+            existingTargetUID: existing?.targetDeviceUID,
+            existingProcessObjectIDs: existing?.targetProcessIDs ?? [],
+            desiredTargetUID: targetUID,
+            desiredProcessObjectIDs: processIDs
+        )
 
-        let targetDevice: OutputAudioDevice? = {
-            if s.preferredOutputUID != "default" {
-                return outputDevices.first(where: { $0.uid == s.preferredOutputUID }) ?? defaultOutputDevice
-            }
-            return defaultOutputDevice
-        }()
+        switch action {
+        case .stop:
+            stopTap(for: app.bundleID, refreshGlobalExclusions: false)
 
-        guard let target = targetDevice else { return }
-
-        let processObj = app.processObjectID != AudioObjectID(kAudioObjectUnknown)
-            ? app.processObjectID
-            : (translatePIDToProcessObject(app.pid) ?? AudioObjectID(kAudioObjectUnknown))
-
-        guard processObj != AudioObjectID(kAudioObjectUnknown) else {
-            return
-        }
-
-        if let existing = activeTaps[app.bundleID],
-           existing.targetDeviceUID == target.uid,
-           existing.targetProcessID == processObj {
+        case .keep:
+            guard let existing else { return }
             existing.processor.configure(
                 bandsDB: s.bandsDB,
-                preampDB: effectivePreamp(for: s),
+                preampDB: s.preampDB,
                 highPassHz: s.highPassHz,
-                enabled: s.eqEnabled || s.magicBoost
+                enabled: s.eqEnabled,
+                magicBoost: s.magicBoost
             )
-            existing.processor.setGain(s.muted ? 0.0 : s.volume)
-            existing.processor.setBalance(s.stereoPan)
-            return
-        }
+            applyAppTapGainAndBalance(existing, settings: s)
 
-        stopTap(for: app.bundleID)
-        do {
-            try startTap(for: app, processObjectID: processObj, targetDevice: target, settings: s)
-        } catch {
-            logger.error("Tap start failed for \(app.bundleID): \(error.localizedDescription)")
+        case .restart:
+            stopTap(for: app.bundleID, refreshGlobalExclusions: false)
+            if let targetUID, !processIDs.isEmpty {
+                let target = outputDevices.first(where: { $0.uid == targetUID })
+                    ?? (defaultOutputDevice?.uid == targetUID ? defaultOutputDevice : nil)
+                if let target {
+                    do {
+                        try startTap(for: app, processObjectIDs: processIDs, targetDevice: target, settings: s)
+                    } catch {
+                        logger.error("Tap start failed for \(app.bundleID): \(error.localizedDescription)")
+                        lastError = error.localizedDescription
+                    }
+                }
+            }
         }
+        refreshGlobalTapExclusionsIfNeeded()
+    }
+
+    /// Pure builder for the process tap description. Includes every resolved
+    /// process object attributed to the app in a deduplicated deterministic order.
+    nonisolated static func makeProcessTapDescription(
+        appName: String,
+        processObjectIDs: [AudioObjectID],
+        uuid: UUID
+    ) -> CATapDescription {
+        let uniqueIDs = ProcessObjectResolution.normalizedTapProcessIDs(processObjectIDs)
+        let description = CATapDescription(stereoMixdownOfProcesses: uniqueIDs)
+        description.uuid = uuid
+        description.name = "ToneTap \(appName)"
+        description.isPrivate = true
+        description.muteBehavior = .mutedWhenTapped
+        return description
     }
 
     func startTap(
         for app: RunningAudioApp,
-        processObjectID: AudioObjectID,
+        processObjectIDs: [AudioObjectID],
         targetDevice: OutputAudioDevice,
         settings: AppAudioSettings
     ) throws {
-        let description = CATapDescription(stereoMixdownOfProcesses: [processObjectID])
+        let uniqueIDs = ProcessObjectResolution.normalizedTapProcessIDs(processObjectIDs)
+        guard !uniqueIDs.isEmpty else {
+            let message = "No audio process objects available for \(app.displayName)."
+            lastError = message
+            throw AudioTapFailure(message)
+        }
+
         let tapUUID = UUID()
-        description.uuid = tapUUID
-        description.name = "ToneTap \(app.displayName)"
-        description.isPrivate = true
-        description.muteBehavior = .mutedWhenTapped
+        let description = Self.makeProcessTapDescription(
+            appName: app.displayName,
+            processObjectIDs: uniqueIDs,
+            uuid: tapUUID
+        )
 
         var tapID = AudioObjectID(kAudioObjectUnknown)
         let status = AudioHardwareCreateProcessTap(description, &tapID)
         guard status == noErr else {
-            lastError = describeTapError(status)
-            throw NSError(domain: NSOSStatusErrorDomain, code: Int(status))
+            let message = describeTapError(status)
+            lastError = message
+            throw AudioTapFailure(message)
         }
 
         let processor = EQProcessor(sampleRate: targetDevice.sampleRate > 0 ? targetDevice.sampleRate : 48_000)
         processor.configure(
             bandsDB: settings.bandsDB,
-            preampDB: effectivePreamp(for: settings),
+            preampDB: settings.preampDB,
             highPassHz: settings.highPassHz,
-            enabled: settings.eqEnabled || settings.magicBoost
+            enabled: settings.eqEnabled,
+            magicBoost: settings.magicBoost
         )
-        processor.setGain(settings.muted ? 0.0 : settings.volume)
-        processor.setBalance(settings.stereoPan)
+        applyAppTapGainAndBalance(
+            to: processor,
+            targetDeviceUID: targetDevice.uid,
+            settings: settings
+        )
 
         let aggDescription: [String: Any] = [
             kAudioAggregateDeviceNameKey: "ToneTap Aggregate - \(app.displayName)",
@@ -113,18 +154,24 @@ extension AudioTapEngine {
         let aggStatus = AudioHardwareCreateAggregateDevice(aggDescription as CFDictionary, &aggregateID)
         guard aggStatus == noErr else {
             AudioHardwareDestroyProcessTap(tapID)
-            lastError = "Aggregate device failed for \(app.displayName) (OSStatus \(aggStatus))."
-            throw NSError(domain: NSOSStatusErrorDomain, code: Int(aggStatus))
+            let message = "Aggregate device failed for \(app.displayName) (OSStatus \(aggStatus))."
+            lastError = message
+            throw AudioTapFailure(message)
         }
 
         var ioProcID: AudioDeviceIOProcID?
-        let appIOBlock = Self.makeRealtimeIOBlock(processor: processor)
+        let inputOffset = tapInputBufferOffset(for: aggregateID)
+        let appIOBlock = Self.makeRealtimeIOBlock(
+            processor: processor,
+            inputBufferOffset: inputOffset
+        )
         let procStatus = AudioDeviceCreateIOProcIDWithBlock(&ioProcID, aggregateID, nil, appIOBlock)
         guard procStatus == noErr, let validProcID = ioProcID else {
             AudioHardwareDestroyAggregateDevice(aggregateID)
             AudioHardwareDestroyProcessTap(tapID)
-            lastError = "IOProc setup failed for \(app.displayName) (OSStatus \(procStatus))."
-            throw NSError(domain: NSOSStatusErrorDomain, code: Int(procStatus))
+            let message = "IOProc setup failed for \(app.displayName) (OSStatus \(procStatus))."
+            lastError = message
+            throw AudioTapFailure(message)
         }
 
         let startStatus = AudioDeviceStart(aggregateID, validProcID)
@@ -132,8 +179,9 @@ extension AudioTapEngine {
             AudioDeviceDestroyIOProcID(aggregateID, validProcID)
             AudioHardwareDestroyAggregateDevice(aggregateID)
             AudioHardwareDestroyProcessTap(tapID)
-            lastError = "Audio start failed for \(app.displayName) (OSStatus \(startStatus))."
-            throw NSError(domain: NSOSStatusErrorDomain, code: Int(startStatus))
+            let message = "Audio start failed for \(app.displayName) (OSStatus \(startStatus))."
+            lastError = message
+            throw AudioTapFailure(message)
         }
 
         activeTaps[app.bundleID] = ActiveTapHandle(
@@ -142,13 +190,17 @@ extension AudioTapEngine {
             ioProcID: validProcID,
             processor: processor,
             targetDeviceUID: targetDevice.uid,
-            targetProcessID: processObjectID
+            targetProcessIDs: uniqueIDs
         )
         lastError = nil
         activeTapCount = activeTaps.count + (globalTapHandle != nil ? 1 : 0)
     }
 
     public func stopTap(for bundleID: String) {
+        stopTap(for: bundleID, refreshGlobalExclusions: true)
+    }
+
+    func stopTap(for bundleID: String, refreshGlobalExclusions: Bool) {
         if let handle = activeTaps.removeValue(forKey: bundleID) {
             AudioDeviceStop(handle.aggregateID, handle.ioProcID)
             AudioDeviceDestroyIOProcID(handle.aggregateID, handle.ioProcID)
@@ -156,6 +208,9 @@ extension AudioTapEngine {
             AudioHardwareDestroyProcessTap(handle.tapID)
             activeTapCount = activeTaps.count + (globalTapHandle != nil ? 1 : 0)
             appLevels[bundleID] = 0
+        }
+        if refreshGlobalExclusions {
+            refreshGlobalTapExclusionsIfNeeded()
         }
     }
 

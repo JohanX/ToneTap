@@ -23,6 +23,15 @@ struct EqCurveCanvas: View {
             let plotW = max(1, w - padL - padR)
             let plotH = max(1, h - padT - padB)
             let zeroY = padT + plotH * 0.5
+            // Recompute exact biquad response only when body inputs change, not per
+            // Canvas draw call.
+            let curveDB = EQResponse.responseCurveDB(
+                bandsDB: bands,
+                preampDB: preampDB,
+                highPassHz: highPassHz,
+                enabled: enabled,
+                steps: 72
+            )
 
             ZStack {
                 Canvas { ctx, _ in
@@ -56,13 +65,12 @@ struct EqCurveCanvas: View {
                         )
                     }
 
-                    // Smooth curve
-                    let steps = 72
+                    // Smooth curve (exact biquad magnitude response)
+                    let steps = max(1, curveDB.count - 1)
                     var curvePath = Path()
                     for i in 0...steps {
                         let norm = Double(i) / Double(steps)
-                        let freq = 20.0 * pow(1000.0, norm)
-                        let db = computeResponseDB(freq: freq)
+                        let db = curveDB[i]
                         let px = padL + CGFloat(norm) * plotW
                         let py = padT + CGFloat((15.0 - max(-15.0, min(15.0, db))) / 30.0) * plotH
                         if i == 0 { curvePath.move(to: CGPoint(x: px, y: py)) }
@@ -132,22 +140,4 @@ struct EqCurveCanvas: View {
         return bestIdx
     }
 
-    private func computeResponseDB(freq: Double) -> Double {
-        guard enabled else { return 0 }
-        var total = Double(preampDB)
-        let logF = log2(freq)
-        for (idx, center) in EQProcessor.frequencies.enumerated() {
-            let g = idx < bands.count ? Double(bands[idx]) : 0
-            if abs(g) < 0.01 { continue }
-            let d = logF - log2(center)
-            total += g * exp(-(d * d) / 0.72)
-        }
-        if highPassHz > 20.5 && freq < Double(highPassHz) * 2.0 {
-            let ratio = max(0.05, freq / Double(highPassHz))
-            if ratio < 1.0 {
-                total += 20.0 * log10(ratio * ratio)
-            }
-        }
-        return max(-15.0, min(15.0, total))
-    }
 }

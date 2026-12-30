@@ -25,6 +25,8 @@ final class ToneTapAppDelegate: NSObject, NSApplicationDelegate {
     private var isOpen: Bool = false
     private var globalClickMonitor: Any?
     private var localKeyMonitor: Any?
+    private var mediaKeyMonitor: MediaKeyMonitor?
+    private var volumeHUDController: VolumeHUDController?
     private var systemAppearanceObserver: NSObjectProtocol?
     private var cancellables: Set<AnyCancellable> = []
 
@@ -39,7 +41,7 @@ final class ToneTapAppDelegate: NSObject, NSApplicationDelegate {
         statusItem = item
 
         let main = makeFloatingPanel()
-        let mainHosting = NSHostingView(rootView: ToneTapMainWindowView(engine: engine, state: popoverState))
+        let mainHosting = ToneTapHostingView(rootView: ToneTapMainWindowView(engine: engine, state: popoverState))
         mainHosting.wantsLayer = true
         mainHosting.layer?.backgroundColor = NSColor.clear.cgColor
         main.contentView = mainHosting
@@ -47,7 +49,7 @@ final class ToneTapAppDelegate: NSObject, NSApplicationDelegate {
         mainHost = mainHosting
 
         let side = makeFloatingPanel()
-        let sideHosting = NSHostingView(rootView: ToneTapSideWindowView(engine: engine, state: popoverState))
+        let sideHosting = ToneTapHostingView(rootView: ToneTapSideWindowView(engine: engine, state: popoverState))
         sideHosting.wantsLayer = true
         sideHosting.layer?.backgroundColor = NSColor.clear.cgColor
         side.contentView = sideHosting
@@ -57,6 +59,7 @@ final class ToneTapAppDelegate: NSObject, NSApplicationDelegate {
         applyAppearance(popoverState.themeOverride)
         updateStatusItem()
         bindState()
+        bindMediaKeys()
 
         systemAppearanceObserver = DistributedNotificationCenter.default().addObserver(
             forName: NSNotification.Name("AppleInterfaceThemeChangedNotification"),
@@ -64,7 +67,9 @@ final class ToneTapAppDelegate: NSObject, NSApplicationDelegate {
             queue: .main
         ) { [weak self] _ in
             Task { @MainActor [weak self] in
-                guard let self, self.popoverState.themeOverride == "system" else { return }
+                guard let self else { return }
+                self.popoverState.refreshSystemAppearance()
+                guard self.popoverState.themeOverride == "system" else { return }
                 self.applyAppearance("system")
             }
         }
@@ -94,6 +99,10 @@ final class ToneTapAppDelegate: NSObject, NSApplicationDelegate {
             DistributedNotificationCenter.default().removeObserver(systemAppearanceObserver)
             self.systemAppearanceObserver = nil
         }
+        mediaKeyMonitor?.invalidate()
+        mediaKeyMonitor = nil
+        volumeHUDController?.invalidate()
+        volumeHUDController = nil
         engine.shutdownAllTaps()
     }
 
@@ -191,6 +200,36 @@ final class ToneTapAppDelegate: NSObject, NSApplicationDelegate {
             .store(in: &cancellables)
     }
 
+    private func bindMediaKeys() {
+        let hud = VolumeHUDController()
+        volumeHUDController = hud
+
+        let monitor = MediaKeyMonitor(
+            onAction: { [weak self] action in
+                guard let self else { return }
+                self.engine.handleVolumeKey(action)
+                self.volumeHUDController?.show(
+                    volume: self.engine.masterVolume,
+                    muted: self.engine.masterMuted
+                )
+            },
+            onStatusChange: { [weak self] active, permissionRequired in
+                self?.engine.setVolumeKeyControlStatus(
+                    active: active,
+                    permissionRequired: permissionRequired
+                )
+            }
+        )
+        mediaKeyMonitor = monitor
+
+        engine.$softwareVolumeActive
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] active in
+                self?.mediaKeyMonitor?.setIntercepting(active)
+            }
+            .store(in: &cancellables)
+    }
+
     private func updateStatusItem() {
         guard let button = statusItem?.button else { return }
         let symbolName = engine.masterMuted ? "speaker.slash.fill" : "slider.horizontal.3"
@@ -205,18 +244,10 @@ final class ToneTapAppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func applyAppearance(_ mode: String) {
-        let appearance: NSAppearance?
-        if mode == "dark" {
-            appearance = NSAppearance(named: .darkAqua)
-        } else if mode == "light" {
-            appearance = NSAppearance(named: .aqua)
-        } else {
-            // Resolve the current system appearance explicitly. Leaving the panels'
-            // appearance as nil after an override does not reliably refresh SwiftUI's
-            // colorScheme environment, which made the "System" theme button a no-op.
-            let systemIsDark = NSApp.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-            appearance = NSAppearance(named: systemIsDark ? .darkAqua : .aqua)
+        if mode == "system" {
+            popoverState.refreshSystemAppearance()
         }
+        let appearance = NSAppearance(named: popoverState.resolvedIsDark ? .darkAqua : .aqua)
         mainPanel?.appearance = appearance
         sidePanel?.appearance = appearance
     }

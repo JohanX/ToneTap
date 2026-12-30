@@ -1,0 +1,195 @@
+import AppKit
+import ApplicationServices
+import CoreGraphics
+import ToneTapCore
+
+/// Intercepts the keyboard's hardware volume up/down/mute keys only while ToneTap
+/// is actively providing software master volume for the default output device.
+/// On hardware-volume devices events pass straight through to macOS; on devices
+/// without hardware volume controls they control ToneTap's software master volume.
+/// Consuming media-key events requires Accessibility permission.
+final class MediaKeyMonitor: @unchecked Sendable {
+    // NSEventTypeSystemDefined / kCGEventSystemDefined = 14. CoreGraphics does
+    // not expose the enum case in Swift, so use the documented raw value.
+    private static let systemDefinedEventType = CGEventType(rawValue: 14)!
+
+    private let onAction: @MainActor @Sendable (VolumeKeyAction) -> Void
+    private let onStatusChange: @MainActor @Sendable (_ active: Bool, _ permissionRequired: Bool) -> Void
+
+    private let lock = NSLock()
+    private var intercepting = false
+    private var tap: CFMachPort?
+    private var runLoopSource: CFRunLoopSource?
+    private var promptedForAccessibility = false
+    private var retryTask: Task<Void, Never>?
+
+    init(
+        onAction: @escaping @MainActor @Sendable (VolumeKeyAction) -> Void,
+        onStatusChange: @escaping @MainActor @Sendable (_ active: Bool, _ permissionRequired: Bool) -> Void
+    ) {
+        self.onAction = onAction
+        self.onStatusChange = onStatusChange
+    }
+
+    @MainActor
+    func setIntercepting(_ enabled: Bool) {
+        lock.withLock { intercepting = enabled }
+
+        if !enabled {
+            retryTask?.cancel()
+            retryTask = nil
+            if let tap {
+                CGEvent.tapEnable(tap: tap, enable: false)
+            }
+            publishStatus(active: false, permissionRequired: false)
+            return
+        }
+
+        if installOrEnableTap() {
+            retryTask?.cancel()
+            retryTask = nil
+            publishStatus(active: true, permissionRequired: false)
+        } else {
+            publishStatus(active: false, permissionRequired: true)
+            startRetryLoopIfNeeded()
+        }
+    }
+
+    @MainActor
+    func invalidate() {
+        retryTask?.cancel()
+        retryTask = nil
+        lock.withLock { intercepting = false }
+
+        let (existingTap, existingSource): (CFMachPort?, CFRunLoopSource?) = lock.withLock {
+            let pair = (tap, runLoopSource)
+            tap = nil
+            runLoopSource = nil
+            return pair
+        }
+        if let existingTap {
+            CGEvent.tapEnable(tap: existingTap, enable: false)
+            CFMachPortInvalidate(existingTap)
+        }
+        if let existingSource {
+            CFRunLoopRemoveSource(CFRunLoopGetMain(), existingSource, .commonModes)
+        }
+    }
+
+    @MainActor
+    private func installOrEnableTap() -> Bool {
+        if let tap = lock.withLock({ tap }) {
+            CGEvent.tapEnable(tap: tap, enable: true)
+            return true
+        }
+
+        guard AXIsProcessTrusted() else {
+            requestAccessibilityPermissionIfNeeded()
+            return false
+        }
+
+        let mask = CGEventMask(1) << Self.systemDefinedEventType.rawValue
+        guard let newTap = CGEvent.tapCreate(
+            tap: .cghidEventTap,
+            place: .headInsertEventTap,
+            options: .defaultTap,
+            eventsOfInterest: mask,
+            callback: Self.eventTapCallback,
+            userInfo: Unmanaged.passUnretained(self).toOpaque()
+        ), let source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, newTap, 0) else {
+            return false
+        }
+
+        CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
+        CGEvent.tapEnable(tap: newTap, enable: true)
+        lock.withLock {
+            tap = newTap
+            runLoopSource = source
+        }
+        return true
+    }
+
+    @MainActor
+    private func requestAccessibilityPermissionIfNeeded() {
+        guard !promptedForAccessibility else { return }
+        promptedForAccessibility = true
+        // The public AXUIElement.h constant is a mutable C global that Swift 6
+        // rejects referencing from a main-actor method; its documented value is
+        // the stable string "AXTrustedCheckOptionPrompt".
+        let options = ["AXTrustedCheckOptionPrompt": true] as CFDictionary
+        _ = AXIsProcessTrustedWithOptions(options)
+    }
+
+    @MainActor
+    private func startRetryLoopIfNeeded() {
+        guard retryTask == nil else { return }
+        retryTask = Task { @MainActor [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(1))
+                guard let self, !Task.isCancelled else { return }
+                let shouldIntercept = self.lock.withLock { self.intercepting }
+                guard shouldIntercept else { return }
+                if self.installOrEnableTap() {
+                    self.publishStatus(active: true, permissionRequired: false)
+                    self.retryTask = nil
+                    return
+                }
+            }
+        }
+    }
+
+    @MainActor
+    private func publishStatus(active: Bool, permissionRequired: Bool) {
+        onStatusChange(active, permissionRequired)
+    }
+
+    private func reenableIfIntercepting() {
+        let shouldIntercept = lock.withLock { intercepting }
+        guard shouldIntercept, let tap = lock.withLock({ tap }) else { return }
+        CGEvent.tapEnable(tap: tap, enable: true)
+    }
+
+    private func handleSystemDefinedEvent(_ event: CGEvent) -> Unmanaged<CGEvent>? {
+        let shouldIntercept = lock.withLock { intercepting }
+        guard shouldIntercept else { return Unmanaged.passUnretained(event) }
+
+        guard let nsEvent = NSEvent(cgEvent: event),
+              nsEvent.type == .systemDefined,
+              nsEvent.subtype.rawValue == VolumeKeyPolicy.auxControlButtonSubtype else {
+            return Unmanaged.passUnretained(event)
+        }
+
+        let data1 = nsEvent.data1
+        let keyCode = (data1 >> 16) & 0xFFFF
+        let flags = data1 & 0xFFFF
+        guard let parsed = VolumeKeyPolicy.event(keyCode: keyCode, flags: flags) else {
+            return Unmanaged.passUnretained(event)
+        }
+
+        if parsed.phase != .up {
+            let action = parsed.action
+            let callback = onAction
+            Task { @MainActor in
+                callback(action)
+            }
+        }
+        // Consume both key-down and key-up so macOS does not also show its own
+        // no-op volume HUD or mutate a device whose volume is software-controlled.
+        return nil
+    }
+
+    private static let eventTapCallback: CGEventTapCallBack = { _, type, event, userInfo in
+        guard let userInfo else { return Unmanaged.passUnretained(event) }
+        let monitor = Unmanaged<MediaKeyMonitor>.fromOpaque(userInfo).takeUnretainedValue()
+
+        if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
+            monitor.reenableIfIntercepting()
+            return Unmanaged.passUnretained(event)
+        }
+
+        guard type.rawValue == MediaKeyMonitor.systemDefinedEventType.rawValue else {
+            return Unmanaged.passUnretained(event)
+        }
+        return monitor.handleSystemDefinedEvent(event)
+    }
+}

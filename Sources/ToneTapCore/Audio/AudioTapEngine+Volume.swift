@@ -11,29 +11,134 @@ extension AudioTapEngine {
     // MARK: - System Output & Input Volume, Balance, External USB Software Volume
 
     public func deviceSupportsHardwareVolume(_ deviceID: AudioObjectID) -> Bool {
-        var virtualMain = AudioObjectPropertyAddress(
-            mSelector: kAudioHardwareServiceDeviceProperty_VirtualMainVolume,
-            mScope: kAudioDevicePropertyScopeOutput,
-            mElement: kAudioObjectPropertyElementMain
-        )
-        if AudioObjectHasProperty(deviceID, &virtualMain) {
+        probeHardwareVolumeCapability(deviceID).hasHardwareVolume
+    }
+
+    /// Probes each supported hardware-volume property explicitly. The resulting
+    /// mechanism list is stored on `OutputAudioDevice` and used for both reads and
+    /// writes until `refreshDevices()` invalidates it on device changes.
+    func probeHardwareVolumeCapability(_ deviceID: AudioObjectID) -> HardwareVolumeCapability {
+        func isWritable(_ mechanism: HardwareVolumeMechanism) -> Bool {
+            var address = AudioObjectPropertyAddress(
+                mSelector: mechanism.selector,
+                mScope: kAudioDevicePropertyScopeOutput,
+                mElement: mechanism.element
+            )
+            guard AudioObjectHasProperty(deviceID, &address) else { return false }
             var settable: DarwinBoolean = false
-            if AudioObjectIsPropertySettable(deviceID, &virtualMain, &settable) == noErr && settable.boolValue {
-                return true
-            }
+            return AudioObjectIsPropertySettable(deviceID, &address, &settable) == noErr && settable.boolValue
         }
-        var scalarVol = AudioObjectPropertyAddress(
-            mSelector: kAudioDevicePropertyVolumeScalar,
-            mScope: kAudioDevicePropertyScopeOutput,
-            mElement: 1
+        return HardwareVolumeCapability(
+            virtualMainWritable: isWritable(.virtualMain),
+            scalarWritable: isWritable(.scalar(element: 1))
         )
-        if AudioObjectHasProperty(deviceID, &scalarVol) {
+    }
+
+    func probeHardwareMuteElement(
+        _ deviceID: AudioObjectID,
+        capability: HardwareVolumeCapability
+    ) -> UInt32? {
+        for element in HardwareVolumeControl.muteElementCandidates(mechanisms: capability.mechanisms) {
+            var address = hardwareMuteAddress(element: element)
+            guard AudioObjectHasProperty(deviceID, &address) else { continue }
             var settable: DarwinBoolean = false
-            if AudioObjectIsPropertySettable(deviceID, &scalarVol, &settable) == noErr && settable.boolValue {
-                return true
-            }
+            guard AudioObjectIsPropertySettable(deviceID, &address, &settable) == noErr,
+                  settable.boolValue else { continue }
+            var value: UInt32 = 0
+            var size = UInt32(MemoryLayout<UInt32>.size)
+            guard AudioObjectGetPropertyData(deviceID, &address, 0, nil, &size, &value) == noErr,
+                  size == UInt32(MemoryLayout<UInt32>.size) else { continue }
+            return element
         }
-        return false
+        return nil
+    }
+
+    func hardwareMuteAddress(element: UInt32) -> AudioObjectPropertyAddress {
+        AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyMute,
+            mScope: kAudioDevicePropertyScopeOutput,
+            mElement: element
+        )
+    }
+
+    func readHardwareVolume(
+        mechanism: HardwareVolumeMechanism,
+        deviceID: AudioObjectID
+    ) -> Float? {
+        var address = AudioObjectPropertyAddress(
+            mSelector: mechanism.selector,
+            mScope: kAudioDevicePropertyScopeOutput,
+            mElement: mechanism.element
+        )
+        guard AudioObjectHasProperty(deviceID, &address) else { return nil }
+        var volume: Float32 = 0
+        var size = UInt32(MemoryLayout<Float32>.size)
+        guard AudioObjectGetPropertyData(deviceID, &address, 0, nil, &size, &volume) == noErr else {
+            return nil
+        }
+        return max(0.0, min(1.0, volume))
+    }
+
+    func readHardwareVolume(from device: OutputAudioDevice) -> HardwareVolumeReadResult? {
+        HardwareVolumeControl.attemptRead(mechanisms: device.hardwareVolumeMechanisms) { mechanism in
+            readHardwareVolume(mechanism: mechanism, deviceID: device.objectID)
+        }
+    }
+
+    func writeHardwareVolume(
+        _ volume: Float,
+        mechanism: HardwareVolumeMechanism,
+        deviceID: AudioObjectID
+    ) -> Bool {
+        var address = AudioObjectPropertyAddress(
+            mSelector: mechanism.selector,
+            mScope: kAudioDevicePropertyScopeOutput,
+            mElement: mechanism.element
+        )
+        guard AudioObjectHasProperty(deviceID, &address) else { return false }
+        var value = max(0.0, min(1.0, volume))
+        return AudioObjectSetPropertyData(
+            deviceID,
+            &address,
+            0,
+            nil,
+            UInt32(MemoryLayout<Float32>.size),
+            &value
+        ) == noErr
+    }
+
+    func writeHardwareVolume(_ volume: Float, to device: OutputAudioDevice) -> HardwareVolumeWriteOutcome {
+        let outcome = HardwareVolumeControl.attemptWrite(mechanisms: device.hardwareVolumeMechanisms) { mechanism in
+            writeHardwareVolume(volume, mechanism: mechanism, deviceID: device.objectID)
+        }
+        if case .failed = outcome {
+            logger.error("Hardware volume write failed for device")
+        }
+        return outcome
+    }
+
+    func readHardwareMute(element: UInt32, deviceID: AudioObjectID) -> Bool? {
+        var address = hardwareMuteAddress(element: element)
+        guard AudioObjectHasProperty(deviceID, &address) else { return nil }
+        var value: UInt32 = 0
+        var size = UInt32(MemoryLayout<UInt32>.size)
+        guard AudioObjectGetPropertyData(deviceID, &address, 0, nil, &size, &value) == noErr,
+              size == UInt32(MemoryLayout<UInt32>.size) else { return nil }
+        return value != 0
+    }
+
+    func writeHardwareMute(_ muted: Bool, element: UInt32, deviceID: AudioObjectID) -> Bool {
+        var address = hardwareMuteAddress(element: element)
+        guard AudioObjectHasProperty(deviceID, &address) else { return false }
+        var value: UInt32 = muted ? 1 : 0
+        return AudioObjectSetPropertyData(
+            deviceID,
+            &address,
+            0,
+            nil,
+            UInt32(MemoryLayout<UInt32>.size),
+            &value
+        ) == noErr
     }
 
     public func countAppsRouted(to device: OutputAudioDevice) -> Int {
@@ -51,7 +156,6 @@ extension AudioTapEngine {
     public func setForceSoftwareVolume(_ force: Bool, for device: OutputAudioDevice) {
         forceSoftwareByUID[device.uid] = force
         persistState()
-        updateSoftwareVolumeMode()
         applyMasterOutputState()
     }
 
@@ -74,14 +178,7 @@ extension AudioTapEngine {
             lastError = "Failed to switch output device (OSStatus \(status))"
         } else {
             lastError = nil
-            refreshDevices()
-            syncMasterStateFromHardwareIfApplicable()
-            for app in runningApps where settings(for: app.bundleID).preferredOutputUID == "default" {
-                if activeTaps[app.bundleID] != nil {
-                    reconcileTap(for: app)
-                }
-            }
-            applyMasterOutputState()
+            handleDefaultOutputChanged()
         }
     }
 
@@ -153,19 +250,32 @@ extension AudioTapEngine {
             masterMuted = false
         }
         applyMasterOutputState()
-        persistState()
+        schedulePersistState()
     }
 
     public func toggleMasterMute() {
         masterMuted.toggle()
         applyMasterOutputState()
-        persistState()
+        schedulePersistState()
+    }
+
+    /// Applies a hardware media-key action to ToneTap's software master volume.
+    public func handleVolumeKey(_ action: VolumeKeyAction) {
+        let next = VolumeKeyPolicy.apply(
+            action,
+            to: VolumeKeyState(volume: masterVolume, muted: masterMuted)
+        )
+        guard next.volume != masterVolume || next.muted != masterMuted else { return }
+        masterVolume = next.volume
+        masterMuted = next.muted
+        applyMasterOutputState()
+        schedulePersistState()
     }
 
     public func setMasterBalance(_ balance: Float) {
         masterBalance = max(-1.0, min(1.0, balance))
         applyMasterOutputState()
-        persistState()
+        schedulePersistState()
     }
 
     func updateSoftwareVolumeMode() {
@@ -173,74 +283,220 @@ extension AudioTapEngine {
             softwareVolumeActive = false
             return
         }
-        let forced = isSoftwareVolumeForced(for: device)
-        softwareVolumeActive = forced || !device.hasHardwareVolume || abs(masterBalance) >= 0.01
+        let required = SoftwareVolumePolicy.requiresSoftwareVolume(
+            hasHardwareVolume: device.hasHardwareVolume,
+            forced: isSoftwareVolumeForced(for: device),
+            balance: masterBalance
+        )
+        // Published state must reflect an actually running global tap, never just
+        // the requested mode. `applyMasterOutputState()` performs start/stop.
+        softwareVolumeActive = required && globalTapHandle?.targetDeviceUID == device.uid
+    }
+
+    func hardwareIdentityChanged(
+        from previous: OutputAudioDevice?,
+        to current: OutputAudioDevice?
+    ) -> Bool {
+        previous?.objectID != current?.objectID
+            || previous?.uid != current?.uid
+            || previous?.hardwareVolumeMechanisms != current?.hardwareVolumeMechanisms
+            || previous?.hardwareMuteElement != current?.hardwareMuteElement
     }
 
     func syncMasterStateFromHardwareIfApplicable() {
-        guard let device = defaultOutputDevice, device.hasHardwareVolume, !isSoftwareVolumeForced(for: device) else {
+        guard let device = defaultOutputDevice,
+              SoftwareVolumePolicy.action(
+                deviceAvailable: true,
+                hasHardwareVolume: device.hasHardwareVolume,
+                forced: isSoftwareVolumeForced(for: device),
+                balance: masterBalance
+              ) == .hardwareVolume else {
             return
         }
-        var address = AudioObjectPropertyAddress(
-            mSelector: kAudioHardwareServiceDeviceProperty_VirtualMainVolume,
-            mScope: kAudioDevicePropertyScopeOutput,
-            mElement: kAudioObjectPropertyElementMain
-        )
-        var vol: Float32 = masterVolume
-        var size = UInt32(MemoryLayout<Float32>.size)
-        if AudioObjectGetPropertyData(device.objectID, &address, 0, nil, &size, &vol) == noErr {
-            masterVolume = max(0.0, min(1.0, vol))
+        hardwareEchoSuppressor.reset()
+        let volumeResult = readHardwareVolume(from: device)
+        if let volumeResult {
+            selectedHardwareVolumeMechanism = volumeResult.mechanism
+            masterVolume = max(0.0, min(1.0, volumeResult.volume))
+        }
+        if let muteElement = device.hardwareMuteElement {
+            if let muted = readHardwareMute(element: muteElement, deviceID: device.objectID) {
+                masterMuted = muted
+            }
+        } else if let volumeResult, volumeResult.volume > 0 {
+            // Mute is encoded as zero volume on this device, so non-zero hardware
+            // volume means it is currently unmuted (possibly changed while ToneTap
+            // was not running).
+            masterMuted = false
         }
     }
 
-    func applyMasterOutputState() {
-        guard let device = defaultOutputDevice else { return }
-        updateSoftwareVolumeMode()
+    func selectedVolumeMechanism(for device: OutputAudioDevice) -> HardwareVolumeMechanism? {
+        if let selected = selectedHardwareVolumeMechanism,
+           device.hardwareVolumeMechanisms.contains(selected) {
+            return selected
+        }
+        return device.hardwareVolumeMechanisms.first
+    }
 
-        if !softwareVolumeActive && device.hasHardwareVolume {
-            stopGlobalSoftwareTap()
-            var mutableVol: Float32 = masterMuted ? 0.0 : masterVolume
-            var address = AudioObjectPropertyAddress(
-                mSelector: kAudioHardwareServiceDeviceProperty_VirtualMainVolume,
-                mScope: kAudioDevicePropertyScopeOutput,
-                mElement: kAudioObjectPropertyElementMain
-            )
-            AudioObjectSetPropertyData(
-                device.objectID,
-                &address,
-                0,
-                nil,
-                UInt32(MemoryLayout<Float32>.size),
-                &mutableVol
-            )
-        } else {
-            if globalTapHandle == nil || globalTapHandle?.targetDeviceUID != device.uid {
-                stopGlobalSoftwareTap()
-                do {
-                    try startGlobalSoftwareVolumeTap(targetDevice: device)
-                } catch {
-                    logger.error("Global software volume tap failed: \(error.localizedDescription)")
-                }
+    func writeHardwareOutputState(
+        _ state: HardwareOutputWriteState,
+        to device: OutputAudioDevice
+    ) -> Bool {
+        let muteElement = device.hardwareMuteElement
+        let usesHardwareMute = muteElement != nil
+        let targetVolume = state.muted && !usesHardwareMute
+            ? 0.0
+            : max(0.0, min(1.0, state.volume))
+
+        // When unmuting, clear the hardware mute before changing volume so a
+        // subsequent volume-write failure cannot leave the device muted while the
+        // software fallback tries to supply audible output.
+        if let muteElement, !state.muted {
+            guard writeHardwareMute(false, element: muteElement, deviceID: device.objectID) else {
+                logger.error("Hardware unmute write failed for device")
+                return false
             }
-            globalTapHandle?.processor.setGain(masterMuted ? 0.0 : masterVolume)
-            globalTapHandle?.processor.setBalance(masterBalance)
+        }
+
+        let outcome = writeHardwareVolume(targetVolume, to: device)
+        guard case .written(let mechanism) = outcome else {
+            selectedHardwareVolumeMechanism = nil
+            return false
+        }
+        selectedHardwareVolumeMechanism = mechanism
+
+        if let muteElement, state.muted {
+            guard writeHardwareMute(true, element: muteElement, deviceID: device.objectID) else {
+                logger.error("Hardware mute write failed for device")
+                return false
+            }
+        }
+
+        let actualVolume = readHardwareVolume(mechanism: mechanism, deviceID: device.objectID) ?? targetVolume
+        hardwareEchoSuppressor.recordOwnVolumeWrite(actualVolume)
+        if usesHardwareMute {
+            hardwareEchoSuppressor.recordOwnMuteWrite(state.muted)
+        }
+        return true
+    }
+
+    func applyMasterOutputState() {
+        let device = defaultOutputDevice
+        masterOutputController.apply(
+            device: device,
+            masterVolume: masterVolume,
+            masterMuted: masterMuted,
+            masterBalance: masterBalance,
+            forced: device.map { isSoftwareVolumeForced(for: $0) } ?? false
+        )
+        softwareVolumeActive = masterOutputController.softwareVolumeActive
+        if let error = masterOutputController.lastError {
+            lastError = error
+        }
+        refreshAppTapMasterProcessing()
+        updateHardwareOutputObservers()
+    }
+
+    /// Master software volume/balance only applies to audio sent to the current
+    /// default output device. Apps routed elsewhere keep their independent app
+    /// gain/pan and rely on that device's own volume path.
+    func masterSoftwareProcessingApplies(to targetDeviceUID: String) -> Bool {
+        masterOutputController.activeAction == .softwareVolume
+            && defaultOutputDevice?.uid == targetDeviceUID
+    }
+
+    func tapProcessorGain(
+        targetDeviceUID: String,
+        settings: AppAudioSettings
+    ) -> TapProcessorGain {
+        let appGain = settings.muted ? 0.0 : settings.volume
+        guard masterSoftwareProcessingApplies(to: targetDeviceUID) else {
+            return TapProcessorGain(gain: appGain, balance: settings.stereoPan)
+        }
+        let masterGain = masterMuted ? 0.0 : masterVolume
+        return TapOutputComposer.compose(
+            appGain: appGain,
+            appPan: settings.stereoPan,
+            masterGain: masterGain,
+            masterBalance: masterBalance
+        )
+    }
+
+    func applyAppTapGainAndBalance(
+        to processor: EQProcessor,
+        targetDeviceUID: String,
+        settings: AppAudioSettings
+    ) {
+        let parameters = tapProcessorGain(targetDeviceUID: targetDeviceUID, settings: settings)
+        processor.setGain(parameters.gain)
+        processor.setBalance(parameters.balance)
+    }
+
+    func applyAppTapGainAndBalance(_ handle: ActiveTapHandle, settings: AppAudioSettings) {
+        applyAppTapGainAndBalance(
+            to: handle.processor,
+            targetDeviceUID: handle.targetDeviceUID,
+            settings: settings
+        )
+    }
+
+    func refreshAppTapMasterProcessing() {
+        for (bundleID, handle) in activeTaps {
+            applyAppTapGainAndBalance(handle, settings: settings(for: bundleID))
         }
     }
 
     /// Builds the CoreAudio IO block in a nonisolated context so it never inherits
     /// @MainActor isolation. The block runs on CoreAudio's real-time IO thread; an
     /// actor-isolated closure triggers Swift 6's dynamic isolation check (SIGTRAP).
-    nonisolated static func makeRealtimeIOBlock(processor: EQProcessor) -> AudioDeviceIOBlock {
+    nonisolated static func makeRealtimeIOBlock(
+        processor: EQProcessor,
+        inputBufferOffset: Int = 0
+    ) -> AudioDeviceIOBlock {
         return { _, inData, _, outData, _ in
-            processor.process(input: inData, output: outData)
+            processor.process(
+                input: inData,
+                output: outData,
+                inputBufferOffset: inputBufferOffset
+            )
         }
     }
 
-    public func startGlobalSoftwareVolumeTap(targetDevice: OutputAudioDevice) throws {
-        var excluded: [AudioObjectID] = []
-        if let ownObj = translatePIDToProcessObject(getpid()) {
-            excluded.append(ownObj)
+    /// Aggregate devices containing a bidirectional output device expose that
+    /// subdevice's input buffers before the appended stereo tap buffer. The tap is
+    /// the final input stream, so skip the leading subdevice input buffers.
+    func tapInputBufferOffset(for aggregateID: AudioObjectID) -> Int {
+        var address = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyStreamConfiguration,
+            mScope: kAudioObjectPropertyScopeInput,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var size: UInt32 = 0
+        guard AudioObjectGetPropertyDataSize(aggregateID, &address, 0, nil, &size) == noErr,
+              size > 0 else {
+            return 0
         }
+        let storage = UnsafeMutableRawPointer.allocate(
+            byteCount: Int(size),
+            alignment: MemoryLayout<AudioBufferList>.alignment
+        )
+        defer { storage.deallocate() }
+        guard AudioObjectGetPropertyData(aggregateID, &address, 0, nil, &size, storage) == noErr else {
+            return 0
+        }
+        let buffers = UnsafeMutableAudioBufferListPointer(
+            storage.assumingMemoryBound(to: AudioBufferList.self)
+        )
+        let activeInputBuffers = buffers.filter { $0.mNumberChannels > 0 }.count
+        return max(0, activeInputBuffers - 1)
+    }
+
+    public func startGlobalSoftwareVolumeTap(targetDevice: OutputAudioDevice) throws {
+        let excluded = GlobalTapExclusionPolicy.exclusions(
+            ownProcessID: translatePIDToProcessObject(getpid()),
+            tapProcessIDs: activeTaps.values.map(\.targetProcessIDs)
+        )
 
         let description = CATapDescription(stereoGlobalTapButExcludeProcesses: excluded)
         let tapUUID = UUID()
@@ -252,8 +508,9 @@ extension AudioTapEngine {
         var tapID = AudioObjectID(kAudioObjectUnknown)
         let status = AudioHardwareCreateProcessTap(description, &tapID)
         guard status == noErr else {
-            lastError = describeTapError(status)
-            throw NSError(domain: NSOSStatusErrorDomain, code: Int(status))
+            let message = describeTapError(status)
+            lastError = message
+            throw AudioTapFailure(message)
         }
 
         let processor = EQProcessor(sampleRate: targetDevice.sampleRate > 0 ? targetDevice.sampleRate : 48_000)
@@ -280,18 +537,24 @@ extension AudioTapEngine {
         let aggStatus = AudioHardwareCreateAggregateDevice(aggDescription as CFDictionary, &aggID)
         guard aggStatus == noErr else {
             AudioHardwareDestroyProcessTap(tapID)
-            lastError = "Aggregate device creation failed (OSStatus \(aggStatus))."
-            throw NSError(domain: NSOSStatusErrorDomain, code: Int(aggStatus))
+            let message = "Aggregate device creation failed (OSStatus \(aggStatus))."
+            lastError = message
+            throw AudioTapFailure(message)
         }
 
         var procID: AudioDeviceIOProcID?
-        let globalIOBlock = Self.makeRealtimeIOBlock(processor: processor)
+        let inputOffset = tapInputBufferOffset(for: aggID)
+        let globalIOBlock = Self.makeRealtimeIOBlock(
+            processor: processor,
+            inputBufferOffset: inputOffset
+        )
         let procStatus = AudioDeviceCreateIOProcIDWithBlock(&procID, aggID, nil, globalIOBlock)
         guard procStatus == noErr, let validProcID = procID else {
             AudioHardwareDestroyAggregateDevice(aggID)
             AudioHardwareDestroyProcessTap(tapID)
-            lastError = "Audio IOProc setup failed (OSStatus \(procStatus))."
-            throw NSError(domain: NSOSStatusErrorDomain, code: Int(procStatus))
+            let message = "Audio IOProc setup failed (OSStatus \(procStatus))."
+            lastError = message
+            throw AudioTapFailure(message)
         }
 
         let startStatus = AudioDeviceStart(aggID, validProcID)
@@ -299,8 +562,9 @@ extension AudioTapEngine {
             AudioDeviceDestroyIOProcID(aggID, validProcID)
             AudioHardwareDestroyAggregateDevice(aggID)
             AudioHardwareDestroyProcessTap(tapID)
-            lastError = "Audio device start failed (OSStatus \(startStatus))."
-            throw NSError(domain: NSOSStatusErrorDomain, code: Int(startStatus))
+            let message = "Audio device start failed (OSStatus \(startStatus))."
+            lastError = message
+            throw AudioTapFailure(message)
         }
 
         globalTapHandle = ActiveTapHandle(
@@ -309,8 +573,10 @@ extension AudioTapEngine {
             ioProcID: validProcID,
             processor: processor,
             targetDeviceUID: targetDevice.uid,
-            targetProcessID: AudioObjectID(kAudioObjectUnknown)
+            targetProcessIDs: []
         )
+        globalTapExcludedProcessIDs = Set(excluded)
+        softwareVolumeActive = true
         lastError = nil
         activeTapCount = activeTaps.count + 1
     }
@@ -322,7 +588,35 @@ extension AudioTapEngine {
             AudioHardwareDestroyAggregateDevice(handle.aggregateID)
             AudioHardwareDestroyProcessTap(handle.tapID)
             globalTapHandle = nil
+            globalTapExcludedProcessIDs = []
+            softwareVolumeActive = false
             activeTapCount = activeTaps.count
+        }
+    }
+
+    /// Per-app taps change which processes must be excluded from the global
+    /// software-volume tap. Recreate the global tap only when that exclusion set
+    /// actually changed so start/stop reconciliation remains cheap and idempotent.
+    func refreshGlobalTapExclusionsIfNeeded() {
+        guard let handle = globalTapHandle else { return }
+        let ownProcessID = translatePIDToProcessObject(getpid())
+        let excluded = GlobalTapExclusionPolicy.exclusions(
+            ownProcessID: ownProcessID,
+            tapProcessIDs: activeTaps.values.map(\.targetProcessIDs)
+        )
+        guard Set(excluded) != globalTapExcludedProcessIDs else { return }
+
+        let targetUID = handle.targetDeviceUID
+        stopGlobalSoftwareTap()
+        guard let device = outputDevices.first(where: { $0.uid == targetUID })
+            ?? (defaultOutputDevice?.uid == targetUID ? defaultOutputDevice : nil) else {
+            return
+        }
+        do {
+            try startGlobalSoftwareVolumeTap(targetDevice: device)
+        } catch {
+            softwareVolumeActive = false
+            lastError = error.localizedDescription
         }
     }
 }

@@ -8,7 +8,7 @@ A native Swift 6 menu bar audio controller for **macOS 26+**, built as a SoundSo
 - **Live app & device discovery**: Discovers running applications via `NSWorkspace` and CoreAudio's process object list, resolves helper/sub-process audio streams back to their owning app, and detects connected CoreAudio input/output devices automatically.
 - **Per-app routing & 10-band EQ**: Click any app to set output routing, volume, mute, overdrive (up to 400%), Magic Boost, stereo pan, high-pass filter, and a 10-band EQ (`32 Hz`–`16 kHz`) with a draggable frequency-response curve and built-in or custom presets.
 - **System audio controls**: System output volume, mute, input selection, and global L/R balance straight from the main popover.
-- **External USB interface support**: Automatically detects interfaces without hardware volume support and uses software attenuation instead, with a per-device override in the **Interfaces** panel.
+- **External USB interface support**: Automatically detects interfaces without hardware volume support and uses software attenuation instead, with a per-device override in the **Interfaces** panel. When software volume is active, the MacBook volume up/down/mute keys control ToneTap's master volume (requires Accessibility permission), with an on-screen volume indicator.
 - **Themes**: Dark, Light, and System appearance, with live updates when macOS appearance changes.
 - **Persistence**: App settings, custom presets, software-volume overrides, master state, and theme are stored in `UserDefaults`.
 

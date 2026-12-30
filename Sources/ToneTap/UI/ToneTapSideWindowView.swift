@@ -7,16 +7,11 @@ import ToneTapCore
 struct ToneTapSideWindowView: View {
     @ObservedObject var engine: AudioTapEngine
     @ObservedObject var state: PopoverState
-    @Environment(\.colorScheme) private var systemScheme
 
     @State private var newPresetName: String = ""
     @State private var presetError: String?
 
-    private var isDark: Bool {
-        if state.themeOverride == "dark" { return true }
-        if state.themeOverride == "light" { return false }
-        return systemScheme == .dark
-    }
+    private var isDark: Bool { state.resolvedIsDark }
 
     private var p: ToneTapPalette { ToneTapPalette(isDark: isDark) }
 
@@ -50,7 +45,7 @@ struct ToneTapSideWindowView: View {
         .shadow(color: Color.black.opacity(isDark ? 0.50 : 0.18), radius: 14, x: 0, y: 6)
         .padding(18)
         .fixedSize(horizontal: true, vertical: true)
-        .preferredColorScheme(state.themeOverride == "dark" ? .dark : (state.themeOverride == "light" ? .light : nil))
+        .preferredColorScheme(isDark ? .dark : .light)
         .onChange(of: state.drawer) { _, _ in
             presetError = nil
         }
@@ -605,6 +600,37 @@ struct ToneTapSideWindowView: View {
                     Text("\(engine.activeTapCount)")
                         .font(.system(size: 12, design: .monospaced))
                         .foregroundStyle(p.textPrimary)
+                }
+
+                HStack(spacing: 8) {
+                    Text("Volume Keys")
+                        .font(.system(size: 12))
+                        .foregroundStyle(p.textSecondary)
+                    Spacer(minLength: 8)
+                    if engine.softwareVolumeActive {
+                        if engine.volumeKeyControlActive {
+                            Text("ToneTap software volume")
+                                .font(.system(size: 11, design: .monospaced))
+                                .foregroundStyle(p.textPrimary)
+                        } else if engine.volumeKeyPermissionRequired {
+                            Button("Grant Accessibility") {
+                                if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
+                                    NSWorkspace.shared.open(url)
+                                }
+                            }
+                            .buttonStyle(.plain)
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(p.accent)
+                        } else {
+                            Text("Starting…")
+                                .font(.system(size: 11, design: .monospaced))
+                                .foregroundStyle(p.textSecondary)
+                        }
+                    } else {
+                        Text("System hardware")
+                            .font(.system(size: 11, design: .monospaced))
+                            .foregroundStyle(p.textSecondary)
+                    }
                 }
 
                 HStack(spacing: 12) {

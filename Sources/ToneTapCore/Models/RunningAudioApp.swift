@@ -8,6 +8,8 @@ public struct RunningAudioApp: Identifiable {
     public let pid: pid_t
     public let displayName: String
     public let icon: NSImage?
-    public var processObjectID: AudioObjectID
+    /// All CoreAudio process objects attributed to this app (main process and
+    /// helper/sub-processes), deduplicated and deterministically ordered.
+    public var processObjectIDs: [AudioObjectID]
     public var isPlayingAudio: Bool
 }

@@ -4,6 +4,19 @@ import Testing
 
 @Suite("Models & presets")
 struct ModelTests {
+    @Test("Theme override resolves system mode from the current system appearance")
+    func themeResolution() {
+        #expect(ThemeMode.resolveIsDark(override: "dark", systemIsDark: false))
+        #expect(ThemeMode.resolveIsDark(override: "dark", systemIsDark: true))
+        #expect(!ThemeMode.resolveIsDark(override: "light", systemIsDark: false))
+        #expect(!ThemeMode.resolveIsDark(override: "light", systemIsDark: true))
+        #expect(ThemeMode.resolveIsDark(override: "system", systemIsDark: true))
+        #expect(!ThemeMode.resolveIsDark(override: "system", systemIsDark: false))
+        // Unknown persisted values fall back to system rather than forcing dark.
+        #expect(!ThemeMode.resolveIsDark(override: "invalid", systemIsDark: false))
+        #expect(ThemeMode.resolveIsDark(override: "invalid", systemIsDark: true))
+    }
+
     @Test("Built-in presets are complete and uniquely identified")
     func builtInPresets() {
         let presets = BuiltInPresets.all
@@ -68,8 +81,92 @@ struct ModelTests {
         #expect(decoded == settings)
     }
 
+    @Test("Settings delta classifies control changes by audio impact")
+    func settingsDeltaClassification() {
+        let base = AppAudioSettings.standard
+
+        var volume = base
+        volume.volume = 1.5
+        let volumeDelta = AppSettingsDelta(old: base, new: volume)
+        #expect(volumeDelta.gainChanged)
+        #expect(!volumeDelta.dspChanged && !volumeDelta.routingChanged && !volumeDelta.balanceChanged)
+        #expect(volumeDelta.affectsAudioProcessing)
+
+        var muted = base
+        muted.muted = true
+        #expect(AppSettingsDelta(old: base, new: muted).gainChanged)
+
+        var pan = base
+        pan.stereoPan = -0.4
+        let panDelta = AppSettingsDelta(old: base, new: pan)
+        #expect(panDelta.balanceChanged && !panDelta.dspChanged)
+
+        var eq = base
+        eq.bandsDB[2] = 4.0
+        let eqDelta = AppSettingsDelta(old: base, new: eq)
+        #expect(eqDelta.dspChanged && !eqDelta.gainChanged)
+        var bypass = base
+        bypass.eqEnabled = false
+        #expect(AppSettingsDelta(old: base, new: bypass).dspChanged)
+        var boost = base
+        boost.magicBoost = true
+        #expect(AppSettingsDelta(old: base, new: boost).dspChanged)
+        var hpf = base
+        hpf.highPassHz = 120
+        #expect(AppSettingsDelta(old: base, new: hpf).dspChanged)
+
+        var route = base
+        route.preferredOutputUID = "com.example.device"
+        #expect(AppSettingsDelta(old: base, new: route).routingChanged)
+
+        var pin = base
+        pin.pinned = true
+        pin.eqPresetID = "bass-boost"
+        pin.overdriveEnabled = true
+        let metadataDelta = AppSettingsDelta(old: base, new: pin)
+        #expect(metadataDelta.metadataChanged && !metadataDelta.affectsAudioProcessing)
+
+        #expect(AppSettingsDelta(old: base, new: base).isEmpty)
+    }
+
     @Test("EQProcessor exposes the standard 10-band frequency grid")
     func eqFrequencies() {
         #expect(EQProcessor.frequencies == [32, 64, 125, 250, 500, 1000, 2000, 4000, 8000, 16000])
+    }
+}
+
+@Suite("Debounced persistence")
+struct DebouncedPersisterTests {
+    @Test("High-frequency edits coalesce and flush writes the latest value")
+    @MainActor
+    func coalescesAndFlushesLatestValue() async throws {
+        var value = 0
+        var writes: [Int] = []
+        let persister = DebouncedPersister(delay: .milliseconds(30)) {
+            writes.append(value)
+        }
+
+        value = 1
+        persister.schedule()
+        value = 2
+        persister.schedule()
+        value = 3
+        persister.schedule()
+        #expect(writes.isEmpty)
+
+        // Wait for the trailing write without relying on a tight fixed sleep.
+        for _ in 0..<200 where writes.isEmpty {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(writes == [3])
+
+        // A pending debounce followed by flush must persist the latest value
+        // immediately and cancel the trailing write.
+        value = 4
+        persister.schedule()
+        persister.flush()
+        #expect(writes == [3, 4])
+        try await Task.sleep(for: .milliseconds(60))
+        #expect(writes == [3, 4])
     }
 }

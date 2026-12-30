@@ -30,11 +30,36 @@ extension AudioTapEngine {
 
     public func updateSettings(for bundleID: String, mutate: (inout AppAudioSettings) -> Void) {
         var current = settings(for: bundleID)
+        let previous = current
         mutate(&current)
-        appSettings[bundleID] = current
-        persistState()
+        guard current != previous else { return }
 
-        if let app = runningApps.first(where: { $0.bundleID == bundleID }) {
+        appSettings[bundleID] = current
+        schedulePersistState()
+
+        let delta = AppSettingsDelta(old: previous, new: current)
+        guard delta.affectsAudioProcessing else { return }
+        guard let app = runningApps.first(where: { $0.bundleID == bundleID }) else { return }
+
+        if delta.routingChanged || current.isUnityPassThrough {
+            reconcileTap(for: app)
+            return
+        }
+
+        if let existing = activeTaps[bundleID] {
+            if delta.dspChanged {
+                existing.processor.configure(
+                    bandsDB: current.bandsDB,
+                    preampDB: current.preampDB,
+                    highPassHz: current.highPassHz,
+                    enabled: current.eqEnabled,
+                    magicBoost: current.magicBoost
+                )
+            }
+            if delta.gainChanged || delta.balanceChanged {
+                applyAppTapGainAndBalance(existing, settings: current)
+            }
+        } else {
             reconcileTap(for: app)
         }
     }

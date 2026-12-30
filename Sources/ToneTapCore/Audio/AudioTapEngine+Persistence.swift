@@ -16,6 +16,16 @@ extension AudioTapEngine {
         let balance: Float
     }
 
+    /// Coalesces high-frequency UI edits (slider drags) into a single write while
+    /// keeping persistence responsive. Call `flushPendingPersistence()` before quit.
+    func schedulePersistState() {
+        persistenceScheduler.schedule()
+    }
+
+    func flushPendingPersistence() {
+        persistenceScheduler.flush()
+    }
+
     func persistState() {
         if let data = try? JSONEncoder().encode(appSettings) {
             defaults.set(data, forKey: settingsKey)

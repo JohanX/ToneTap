@@ -1,15 +1,14 @@
 import AppKit
 import SwiftUI
+import ToneTapCore
 
 struct ThemeSegmentedControl: View {
     @Binding var selection: String
     let palette: ToneTapPalette
 
-    private let options: [(id: String, label: String)] = [
-        ("dark", "Dark"),
-        ("light", "Light"),
-        ("system", "System"),
-    ]
+    private let options: [(id: String, label: String)] = ThemeMode.allCases.map {
+        ($0.rawValue, $0.rawValue.capitalized)
+    }
 
     var body: some View {
         HStack(spacing: 2) {

@@ -7,13 +7,8 @@ import ToneTapCore
 struct ToneTapMainWindowView: View {
     @ObservedObject var engine: AudioTapEngine
     @ObservedObject var state: PopoverState
-    @Environment(\.colorScheme) private var systemScheme
 
-    private var isDark: Bool {
-        if state.themeOverride == "dark" { return true }
-        if state.themeOverride == "light" { return false }
-        return systemScheme == .dark
-    }
+    private var isDark: Bool { state.resolvedIsDark }
 
     private var p: ToneTapPalette { ToneTapPalette(isDark: isDark) }
 
@@ -22,7 +17,7 @@ struct ToneTapMainWindowView: View {
             .frame(width: 336)
             .padding(18)
             .fixedSize(horizontal: true, vertical: true)
-            .preferredColorScheme(state.themeOverride == "dark" ? .dark : (state.themeOverride == "light" ? .light : nil))
+            .preferredColorScheme(isDark ? .dark : .light)
     }
 
     // MARK: Main Compact Popover (336px)
@@ -161,6 +156,21 @@ struct ToneTapMainWindowView: View {
                             .foregroundStyle(p.textSecondary)
                             .monospacedDigit()
                             .frame(minWidth: 36, alignment: .trailing)
+
+                        Button(action: { engine.toggleMasterMute() }) {
+                            Image(systemName: engine.masterMuted ? "speaker.slash.fill" : "speaker.wave.2.fill")
+                                .font(.system(size: 11))
+                                .foregroundStyle(engine.masterMuted ? p.danger : p.textSecondary)
+                                .frame(width: 22, height: 22)
+                                .background(
+                                    engine.masterMuted ? p.dangerSoft : Color.clear,
+                                    in: RoundedRectangle(cornerRadius: 5, style: .continuous)
+                                )
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .help(engine.masterMuted ? "Unmute output" : "Mute output")
+                        .accessibilityLabel(engine.masterMuted ? "Unmute output" : "Mute output")
                     }
 
                     // Metadata subtitle
@@ -168,6 +178,25 @@ struct ToneTapMainWindowView: View {
                         .font(.system(size: 10))
                         .foregroundStyle(p.textSecondary)
                         .padding(.leading, 18)
+
+                    if engine.softwareVolumeActive && engine.volumeKeyPermissionRequired {
+                        HStack(spacing: 6) {
+                            Text("Keyboard volume keys need Accessibility permission.")
+                                .font(.system(size: 10))
+                                .foregroundStyle(p.amber)
+                                .fixedSize(horizontal: false, vertical: true)
+                            Spacer(minLength: 4)
+                            Button("Grant") {
+                                if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
+                                    NSWorkspace.shared.open(url)
+                                }
+                            }
+                            .buttonStyle(.plain)
+                            .font(.system(size: 10, weight: .medium))
+                            .foregroundStyle(p.accent)
+                        }
+                        .padding(.leading, 18)
+                    }
 
                     // Master Volume Slider
                     HStack(spacing: 8) {

@@ -2,23 +2,77 @@ import Accelerate
 import CoreAudio
 import Foundation
 import os
+import Synchronization
 
 /// Real-time safe 10-band biquad peaking equalizer + high-pass filter using Accelerate/vDSP.
 /// Supports interleaved and non-interleaved CoreAudio buffers, preamp, overdrive (400%),
 /// L/R balance attenuation, soft-knee limiting, and lock-free peak metering.
+///
+/// Synchronization contract:
+/// - Scalar parameters read by the audio callback (`linearGain`, preamp/boost gain,
+///   `balance`, and `latestPeak`) are atomics, so the callback never reads racy state
+///   and never blocks waiting for UI/control updates.
+/// - Filter setups, enable flags, and delay lines are guarded by `lock`. The audio
+///   callback only tries to acquire `lock` (never waits); if it is held by a control
+///   update, the callback skips the filter chain and still processes gain/limiting.
+/// - `configure()` builds replacement setups before taking `lock`, swaps them under
+///   `lock`, and destroys the old setups only after releasing `lock`. Because the
+///   callback uses setups only while holding `lock`, old setups cannot be freed while
+///   the callback is using them.
 public final class EQProcessor: @unchecked Sendable {
     public static let frequencies: [Double] = [32, 64, 125, 250, 500, 1000, 2000, 4000, 8000, 16000]
 
-    private let sampleRate: Double
-    private let qFactor: Double = 1.414
-    private let lock: UnsafeMutablePointer<os_unfair_lock_s>
+    /// Soft-limiter transfer parameters. Below `limiterThreshold` the signal is
+    /// untouched (linear, unity). Above it, a C1-continuous tanh knee compresses
+    /// toward `limiterCeiling`, so the curve is continuous, strictly monotonic,
+    /// sign-symmetric, and bounded in magnitude by `limiterCeiling` (< 1.0).
+    static let limiterThreshold: Float = 0.92
+    static let limiterCeiling: Float = 0.98
 
-    private var linearGain: Float = 1.0
-    private var preampGain: Float = 1.0
-    private var balance: Float = 0.0
+    @inline(__always)
+    static func limitSample(_ sample: Float) -> Float {
+        let magnitude = abs(sample)
+        guard magnitude > limiterThreshold else { return sample }
+        let kneeWidth = limiterCeiling - limiterThreshold
+        let compressed = limiterThreshold + kneeWidth * tanh((magnitude - limiterThreshold) / kneeWidth)
+        return sample < 0 ? -compressed : compressed
+    }
+
+    /// Magic Boost is an independent +2.5 dB gain stage; it does not enable the
+    /// user EQ filter chain when `enabled` (EQ) is false.
+    static let magicBoostDB: Float = 2.5
+
+    static let peakingQ: Double = 1.414
+    static let highPassQ: Double = 0.7071
+    static let highPassCutoffThreshold: Float = 20.5
+
+    private let sampleRate: Double
+    private let lock: UnsafeMutablePointer<os_unfair_lock_s>
+    private let configLock: UnsafeMutablePointer<os_unfair_lock_s>
+
+    // Atomics protect all scalar state shared between the audio callback and control/UI threads.
+    private let linearGainBits = Atomic<UInt32>(Float(1.0).bitPattern)
+    private let preampGainBits = Atomic<UInt32>(Float(1.0).bitPattern)
+    private let balanceBits = Atomic<UInt32>(Float(0.0).bitPattern)
+    private let latestPeakBits = Atomic<UInt32>(Float(0.0).bitPattern)
+
+    // The following DSP state is only accessed while holding `lock`, except for
+    // configure()'s swap which also holds `lock`.
     private var eqEnabled: Bool = true
     private var hpfEnabled: Bool = false
-    private var latestPeak: Float = 0.0
+
+    // Control-thread-only state guarded by `configLock` (never touched by the callback).
+    private var configuredBandsDB: [Float] = Array(repeating: 0, count: 10)
+    private var configuredHighPassHz: Float = 20.0
+    private var setupAllocationCount: Int = 0
+
+    /// Test/diagnostic hook: number of vDSP biquad setups created by `configure()`
+    /// calls. Used to verify unrelated control changes do not rebuild DSP setups.
+    var debugSetupAllocationCount: Int {
+        os_unfair_lock_lock(configLock)
+        defer { os_unfair_lock_unlock(configLock) }
+        return setupAllocationCount
+    }
 
     private var setupsL: [vDSP_biquad_Setup?] = Array(repeating: nil, count: 10)
     private var setupsR: [vDSP_biquad_Setup?] = Array(repeating: nil, count: 10)
@@ -34,6 +88,8 @@ public final class EQProcessor: @unchecked Sendable {
         self.sampleRate = max(8_000, sampleRate)
         self.lock = UnsafeMutablePointer<os_unfair_lock_s>.allocate(capacity: 1)
         self.lock.initialize(to: os_unfair_lock_s())
+        self.configLock = UnsafeMutablePointer<os_unfair_lock_s>.allocate(capacity: 1)
+        self.configLock.initialize(to: os_unfair_lock_s())
         configure(bandsDB: Array(repeating: 0, count: 10), preampDB: 0, highPassHz: 20, enabled: true)
     }
 
@@ -42,83 +98,158 @@ public final class EQProcessor: @unchecked Sendable {
         for s in setupsR { if let s { vDSP_biquad_DestroySetup(s) } }
         if let hpfSetupL { vDSP_biquad_DestroySetup(hpfSetupL) }
         if let hpfSetupR { vDSP_biquad_DestroySetup(hpfSetupR) }
+        configLock.deinitialize(count: 1)
+        configLock.deallocate()
         lock.deinitialize(count: 1)
         lock.deallocate()
     }
 
     public func consumePeakLevel() -> Float {
-        if os_unfair_lock_trylock(lock) {
-            let value = latestPeak
-            latestPeak *= 0.72
-            os_unfair_lock_unlock(lock)
-            return value
+        var expected = latestPeakBits.load(ordering: .relaxed)
+        while true {
+            let value = Float(bitPattern: expected)
+            let decayed = (value * 0.72).bitPattern
+            let (exchanged, original) = latestPeakBits.compareExchange(
+                expected: expected,
+                desired: decayed,
+                ordering: .relaxed
+            )
+            if exchanged { return value }
+            expected = original
         }
-        return latestPeak
     }
 
     public func setGain(_ gain: Float) {
-        os_unfair_lock_lock(lock)
-        linearGain = max(0.0, min(4.0, gain))
-        os_unfair_lock_unlock(lock)
+        linearGainBits.store(max(0.0, min(4.0, gain)).bitPattern, ordering: .relaxed)
     }
 
     public func setBalance(_ newBalance: Float) {
-        os_unfair_lock_lock(lock)
-        balance = max(-1.0, min(1.0, newBalance))
-        os_unfair_lock_unlock(lock)
+        balanceBits.store(max(-1.0, min(1.0, newBalance)).bitPattern, ordering: .relaxed)
     }
 
-    public func configure(bandsDB: [Float], preampDB: Float, highPassHz: Float = 20, enabled: Bool) {
-        let clampedPreamp = max(-12.0, min(12.0, preampDB))
-        let newPreampGain = Float(pow(10.0, Double(clampedPreamp) / 20.0))
+    @inline(__always)
+    private func publishPeak(_ blockPeak: Float) {
+        guard blockPeak > 0 else { return }
+        let clamped = min(1.0, blockPeak)
+        var expected = latestPeakBits.load(ordering: .relaxed)
+        while true {
+            let current = Float(bitPattern: expected)
+            if clamped <= current { return }
+            let (exchanged, original) = latestPeakBits.compareExchange(
+                expected: expected,
+                desired: clamped.bitPattern,
+                ordering: .relaxed
+            )
+            if exchanged { return }
+            expected = original
+        }
+    }
 
-        var newSetupsL: [vDSP_biquad_Setup?] = Array(repeating: nil, count: 10)
-        var newSetupsR: [vDSP_biquad_Setup?] = Array(repeating: nil, count: 10)
-        for idx in 0..<Self.frequencies.count {
-            let db = idx < bandsDB.count ? Double(max(-12.0, min(12.0, bandsDB[idx]))) : 0.0
+    /// Updates processor parameters. Only biquad setups whose coefficients actually
+    /// changed (individual EQ bands or the high-pass filter) are recreated; preamp,
+    /// Magic Boost, and EQ bypass changes do not allocate or rebuild filter setups.
+    ///
+    /// `enabled` controls the user EQ filter chain (bands, high-pass, and preamp).
+    /// `magicBoost` is an independent gain stage that remains active even when the
+    /// user EQ is bypassed.
+    public func configure(
+        bandsDB: [Float],
+        preampDB: Float,
+        highPassHz: Float = 20,
+        enabled: Bool,
+        magicBoost: Bool = false
+    ) {
+        let clampedPreamp = max(-12.0, min(12.0, preampDB))
+        let preampGain = Float(pow(10.0, Double(clampedPreamp) / 20.0))
+        let boostGain = magicBoost ? Float(pow(10.0, Double(Self.magicBoostDB) / 20.0)) : 1.0
+        let stageGain = (enabled ? preampGain : 1.0) * boostGain
+        let clampedBands: [Float] = (0..<Self.frequencies.count).map { idx in
+            idx < bandsDB.count ? max(-12.0, min(12.0, bandsDB[idx])) : 0.0
+        }
+
+        struct PendingBandUpdate {
+            let index: Int
+            let newL: vDSP_biquad_Setup?
+            let newR: vDSP_biquad_Setup?
+        }
+
+        // Serialize control-thread reconfiguration without ever touching the
+        // real-time callback's lock during setup construction.
+        os_unfair_lock_lock(configLock)
+
+        var pendingBandUpdates: [PendingBandUpdate] = []
+        for idx in 0..<Self.frequencies.count where clampedBands[idx] != configuredBandsDB[idx] {
+            if clampedBands[idx] == 0 {
+                // A 0 dB peaking biquad is the identity transfer function; use nil so
+                // the callback skips it entirely without allocating setups.
+                pendingBandUpdates.append(PendingBandUpdate(index: idx, newL: nil, newR: nil))
+                continue
+            }
             let coeffs = Self.peakingCoefficients(
                 sampleRate: sampleRate,
                 freq: Self.frequencies[idx],
-                gainDB: db,
-                q: qFactor
+                gainDB: Double(clampedBands[idx]),
+                q: Self.peakingQ
             )
-            newSetupsL[idx] = vDSP_biquad_CreateSetup(coeffs, 1)
-            newSetupsR[idx] = vDSP_biquad_CreateSetup(coeffs, 1)
+            let setupL = vDSP_biquad_CreateSetup(coeffs, 1)
+            let setupR = vDSP_biquad_CreateSetup(coeffs, 1)
+            if setupL != nil { setupAllocationCount += 1 }
+            if setupR != nil { setupAllocationCount += 1 }
+            pendingBandUpdates.append(PendingBandUpdate(index: idx, newL: setupL, newR: setupR))
         }
 
-        let useHPF = highPassHz > 20.5
-        let newHPFL: vDSP_biquad_Setup?
-        let newHPFR: vDSP_biquad_Setup?
-        if useHPF {
-            let hpfCoeffs = Self.highPassCoefficients(sampleRate: sampleRate, freq: Double(highPassHz), q: 0.7071)
+        let useHPF = highPassHz > Self.highPassCutoffThreshold
+        let hpfChanged = abs(highPassHz - configuredHighPassHz) > 0.0001
+        var newHPFL: vDSP_biquad_Setup?
+        var newHPFR: vDSP_biquad_Setup?
+        if hpfChanged && useHPF {
+            let hpfCoeffs = Self.highPassCoefficients(sampleRate: sampleRate, freq: Double(highPassHz), q: Self.highPassQ)
             newHPFL = vDSP_biquad_CreateSetup(hpfCoeffs, 1)
             newHPFR = vDSP_biquad_CreateSetup(hpfCoeffs, 1)
-        } else {
-            newHPFL = nil
-            newHPFR = nil
+            if newHPFL != nil { setupAllocationCount += 1 }
+            if newHPFR != nil { setupAllocationCount += 1 }
         }
 
+        var oldSetups: [vDSP_biquad_Setup] = []
+
         os_unfair_lock_lock(lock)
-        let oldL = setupsL
-        let oldR = setupsR
-        let oldHPFL = hpfSetupL
-        let oldHPFR = hpfSetupR
-        setupsL = newSetupsL
-        setupsR = newSetupsR
-        hpfSetupL = newHPFL
-        hpfSetupR = newHPFR
-        preampGain = newPreampGain
+        for update in pendingBandUpdates {
+            if let old = setupsL[update.index] { oldSetups.append(old) }
+            if let old = setupsR[update.index] { oldSetups.append(old) }
+            setupsL[update.index] = update.newL
+            setupsR[update.index] = update.newR
+        }
+        if hpfChanged {
+            if let old = hpfSetupL { oldSetups.append(old) }
+            if let old = hpfSetupR { oldSetups.append(old) }
+            hpfSetupL = newHPFL
+            hpfSetupR = newHPFR
+        }
         eqEnabled = enabled
         hpfEnabled = useHPF
+        preampGainBits.store(stageGain.bitPattern, ordering: .relaxed)
         os_unfair_lock_unlock(lock)
 
-        for s in oldL { if let s { vDSP_biquad_DestroySetup(s) } }
-        for s in oldR { if let s { vDSP_biquad_DestroySetup(s) } }
-        if let oldHPFL { vDSP_biquad_DestroySetup(oldHPFL) }
-        if let oldHPFR { vDSP_biquad_DestroySetup(oldHPFR) }
+        configuredBandsDB = clampedBands
+        configuredHighPassHz = highPassHz
+        os_unfair_lock_unlock(configLock)
+
+        // Safe: callback only dereferences setups while holding `lock`, which we held
+        // during the swap. Any in-flight callback has finished before the swap.
+        for setup in oldSetups {
+            vDSP_biquad_DestroySetup(setup)
+        }
     }
 
-    public func process(input: UnsafePointer<AudioBufferList>, output: UnsafeMutablePointer<AudioBufferList>) {
+    /// Processes audio from `input` to `output`. `inputBufferOffset` skips leading
+    /// input buffers that are not the source tap (for aggregate devices containing a
+    /// bidirectional subdevice, CoreAudio places the subdevice's input buffers before
+    /// the appended process-tap buffer).
+    public func process(
+        input: UnsafePointer<AudioBufferList>,
+        output: UnsafeMutablePointer<AudioBufferList>,
+        inputBufferOffset: Int = 0
+    ) {
         let inBuffers = UnsafeMutableAudioBufferListPointer(UnsafeMutablePointer(mutating: input))
         let outBuffers = UnsafeMutableAudioBufferListPointer(output)
 
@@ -128,23 +259,28 @@ public final class EQProcessor: @unchecked Sendable {
             }
         }
 
-        guard !inBuffers.isEmpty, !outBuffers.isEmpty else { return }
+        guard !outBuffers.isEmpty,
+              inputBufferOffset >= 0,
+              inputBufferOffset < inBuffers.count else { return }
 
         let locked = os_unfair_lock_trylock(lock)
         defer {
             if locked { os_unfair_lock_unlock(lock) }
         }
 
+        let linearGain = Float(bitPattern: linearGainBits.load(ordering: .relaxed))
+        let preampGain = Float(bitPattern: preampGainBits.load(ordering: .relaxed))
+        let balance = Float(bitPattern: balanceBits.load(ordering: .relaxed))
         let gain = linearGain * preampGain
         let leftGain = gain * (balance > 0 ? max(0.0, 1.0 - balance) : 1.0)
         let rightGain = gain * (balance < 0 ? max(0.0, 1.0 + balance) : 1.0)
         var blockPeak: Float = 0.0
 
-        let inCount = inBuffers.count
+        let inCount = inBuffers.count - inputBufferOffset
         let outCount = outBuffers.count
 
         if inCount == 1 && outCount == 1 {
-            let inBuf = inBuffers[0]
+            let inBuf = inBuffers[inputBufferOffset]
             let outBuf = outBuffers[0]
             guard let inRaw = inBuf.mData, let outRaw = outBuf.mData else { return }
             let channels = max(1, Int(inBuf.mNumberChannels))
@@ -187,23 +323,18 @@ public final class EQProcessor: @unchecked Sendable {
             }
 
             for i in 0..<(frameCount * channels) {
-                var s = outPtr[i]
-                if s > 0.92 || s < -0.92 {
-                    s = tanhf(s)
-                    outPtr[i] = s
-                }
+                let s = Self.limitSample(outPtr[i])
+                outPtr[i] = s
                 let a = abs(s)
                 if a > blockPeak { blockPeak = a }
             }
-            if locked && blockPeak > latestPeak {
-                latestPeak = min(1.0, blockPeak)
-            }
+            publishPeak(blockPeak)
             return
         }
 
         let bufferCount = min(inCount, outCount)
         for ch in 0..<bufferCount {
-            let inBuf = inBuffers[ch]
+            let inBuf = inBuffers[inputBufferOffset + ch]
             let outBuf = outBuffers[ch]
             guard let inRaw = inBuf.mData, let outRaw = outBuf.mData else { continue }
             let bytes = min(Int(inBuf.mDataByteSize), Int(outBuf.mDataByteSize))
@@ -240,21 +371,16 @@ public final class EQProcessor: @unchecked Sendable {
             vDSP_vsmul(outPtr, 1, &chGain, outPtr, 1, vDSP_Length(frameCount))
 
             for i in 0..<frameCount {
-                var s = outPtr[i]
-                if s > 0.92 || s < -0.92 {
-                    s = tanhf(s)
-                    outPtr[i] = s
-                }
+                let s = Self.limitSample(outPtr[i])
+                outPtr[i] = s
                 let a = abs(s)
                 if a > blockPeak { blockPeak = a }
             }
         }
-        if locked && blockPeak > latestPeak {
-            latestPeak = min(1.0, blockPeak)
-        }
+        publishPeak(blockPeak)
     }
 
-    private static func peakingCoefficients(sampleRate: Double, freq: Double, gainDB: Double, q: Double) -> [Double] {
+    static func peakingCoefficients(sampleRate: Double, freq: Double, gainDB: Double, q: Double) -> [Double] {
         let a = pow(10.0, gainDB / 40.0)
         let omega = 2.0 * Double.pi * min(freq, sampleRate * 0.45) / sampleRate
         let sn = sin(omega)
@@ -270,7 +396,7 @@ public final class EQProcessor: @unchecked Sendable {
         return [b0 / a0, b1 / a0, b2 / a0, a1 / a0, a2 / a0]
     }
 
-    private static func highPassCoefficients(sampleRate: Double, freq: Double, q: Double) -> [Double] {
+    static func highPassCoefficients(sampleRate: Double, freq: Double, q: Double) -> [Double] {
         let omega = 2.0 * Double.pi * min(freq, sampleRate * 0.45) / sampleRate
         let sn = sin(omega)
         let cs = cos(omega)

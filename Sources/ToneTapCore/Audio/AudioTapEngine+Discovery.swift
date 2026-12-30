@@ -11,6 +11,7 @@ extension AudioTapEngine {
     // MARK: - Device & App Discovery
 
     public func refreshDevices() {
+        let previousDefaultOutput = defaultOutputDevice
         let systemObj = AudioObjectID(kAudioObjectSystemObject)
         var devicesAddr = AudioObjectPropertyAddress(
             mSelector: kAudioHardwarePropertyDevices,
@@ -47,6 +48,7 @@ extension AudioTapEngine {
 
             let outChannels = getChannelCount(devID, scope: kAudioDevicePropertyScopeOutput)
             if outChannels > 0 {
+                let capability = probeHardwareVolumeCapability(devID)
                 outputs.append(OutputAudioDevice(
                     objectID: devID,
                     uid: uid,
@@ -54,7 +56,8 @@ extension AudioTapEngine {
                     transport: transport,
                     sampleRate: sampleRate,
                     outputChannels: outChannels,
-                    hasHardwareVolume: deviceSupportsHardwareVolume(devID),
+                    hardwareVolumeMechanisms: capability.mechanisms,
+                    hardwareMuteElement: probeHardwareMuteElement(devID, capability: capability),
                     isDefault: devID == defaultOutID
                 ))
             }
@@ -82,31 +85,32 @@ extension AudioTapEngine {
             return $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending
         }
 
+        let newDefaultOutput = outputs.first(where: { $0.isDefault }) ?? outputs.first
+        if hardwareIdentityChanged(from: previousDefaultOutput, to: newDefaultOutput) {
+            selectedHardwareVolumeMechanism = nil
+            hardwareEchoSuppressor.reset()
+        }
+
         outputDevices = outputs
         inputDevices = inputs
-        defaultOutputDevice = outputs.first(where: { $0.isDefault }) ?? outputs.first
+        defaultOutputDevice = newDefaultOutput
         defaultInputDevice = inputs.first(where: { $0.isDefault }) ?? inputs.first
         updateSoftwareVolumeMode()
     }
 
     public func refreshRunningApps() {
         let myPID = getpid()
-        let audioProcesses = queryAudioProcessObjects()
-
-        var audioByPID: [pid_t: (objectID: AudioObjectID, bundleID: String?, isPlaying: Bool)] = [:]
-        var audioByBundle: [String: (objectID: AudioObjectID, pid: pid_t, isPlaying: Bool)] = [:]
-
-        for proc in audioProcesses {
-            guard proc.pid != myPID else { continue }
-            audioByPID[proc.pid] = (proc.objectID, proc.bundleID, proc.isPlaying)
-            if let bid = proc.bundleID, !bid.isEmpty {
-                let existing = audioByBundle[bid]
-                if existing == nil || (proc.isPlaying && !(existing?.isPlaying ?? false)) {
-                    audioByBundle[bid] = (proc.objectID, proc.pid, proc.isPlaying)
-                }
-            }
+        let audioProcesses = queryAudioProcessObjects().filter { $0.pid != myPID }
+        let discovered = audioProcesses.map {
+            DiscoveredAudioProcess(
+                objectID: $0.objectID,
+                pid: $0.pid,
+                bundleID: $0.bundleID,
+                isPlaying: $0.isPlaying
+            )
         }
 
+        var regularAppByBundle: [String: NSRunningApplication] = [:]
         var byBundle: [String: RunningAudioApp] = [:]
 
         for app in NSWorkspace.shared.runningApplications {
@@ -114,71 +118,89 @@ extension AudioTapEngine {
                   app.processIdentifier != myPID,
                   let bundleID = app.bundleIdentifier,
                   !bundleID.isEmpty,
-                  bundleID != Bundle.main.bundleIdentifier else {
+                  bundleID != Bundle.main.bundleIdentifier,
+                  regularAppByBundle[bundleID] == nil else {
                 continue
             }
-
-            let pidMatch = audioByPID[app.processIdentifier]
-            let bundleMatch = audioByBundle[bundleID]
-            let processObjectID = pidMatch?.objectID ?? bundleMatch?.objectID ?? translatePIDToProcessObject(app.processIdentifier) ?? AudioObjectID(kAudioObjectUnknown)
-            let isPlaying = (pidMatch?.isPlaying ?? false) || (bundleMatch?.isPlaying ?? false)
-
+            regularAppByBundle[bundleID] = app
             byBundle[bundleID] = RunningAudioApp(
                 bundleID: bundleID,
                 pid: app.processIdentifier,
                 displayName: cleanDisplayName(app.localizedName ?? friendlyNameFromBundleID(bundleID)),
                 icon: app.icon,
-                processObjectID: processObjectID,
-                isPlayingAudio: isPlaying
+                processObjectIDs: [],
+                isPlayingAudio: false
             )
         }
 
-        for proc in audioProcesses where proc.isPlaying && proc.pid != myPID {
-            // Skip if this exact PID or bundle ID is already attached to a regular app.
-            if let existingKey = byBundle.first(where: { $0.value.pid == proc.pid || $0.value.processObjectID == proc.objectID })?.key {
-                byBundle[existingKey]?.isPlayingAudio = true
-                byBundle[existingKey]?.processObjectID = proc.objectID
+        // Attribute each audio process to exactly one owner: its own regular app,
+        // an app with the same bundle ID, an owning app resolved from helper/ancestor
+        // information, or a standalone fallback entry for unattributed processes.
+        var ownerByObjectID: [AudioObjectID: String] = [:]
+        var fallbackOwnerMetadata: [String: (pid: pid_t, displayName: String, icon: NSImage?)] = [:]
+
+        for proc in audioProcesses where proc.objectID != AudioObjectID(kAudioObjectUnknown) {
+            if let running = NSRunningApplication(processIdentifier: proc.pid),
+               running.activationPolicy == .regular,
+               let bid = running.bundleIdentifier,
+               !bid.isEmpty,
+               byBundle[bid] != nil {
+                ownerByObjectID[proc.objectID] = bid
                 continue
             }
 
-            if let bundleID = proc.bundleID, !bundleID.isEmpty, var existing = byBundle[bundleID] {
-                existing.isPlayingAudio = true
-                existing.processObjectID = proc.objectID
-                byBundle[bundleID] = existing
+            if let bid = proc.bundleID, !bid.isEmpty, byBundle[bid] != nil {
+                ownerByObjectID[proc.objectID] = bid
                 continue
             }
 
-            // Resolve helper/sub-process (e.g. Chrome PWA "helper", Electron Helper, WebKit)
-            // back to its owning app name, bundle ID, and icon (just like SoundSource).
             if let owner = resolveOwningApplication(forPID: proc.pid, bundleID: proc.bundleID, regularByBundle: byBundle) {
-                if var existing = byBundle[owner.bundleID] {
-                    existing.isPlayingAudio = true
-                    existing.processObjectID = proc.objectID
-                    byBundle[owner.bundleID] = existing
-                } else {
-                    byBundle[owner.bundleID] = RunningAudioApp(
-                        bundleID: owner.bundleID,
-                        pid: owner.pid,
-                        displayName: owner.displayName,
-                        icon: owner.icon,
-                        processObjectID: proc.objectID,
-                        isPlayingAudio: true
-                    )
+                ownerByObjectID[proc.objectID] = owner.bundleID
+                if byBundle[owner.bundleID] == nil, fallbackOwnerMetadata[owner.bundleID] == nil {
+                    fallbackOwnerMetadata[owner.bundleID] = (owner.pid, owner.displayName, owner.icon)
                 }
                 continue
             }
 
             let rawBundle = proc.bundleID ?? "pid.\(proc.pid)"
-            let running = NSRunningApplication(processIdentifier: proc.pid)
-            let fallbackName = cleanDisplayName(running?.localizedName ?? friendlyNameFromBundleID(rawBundle))
-            byBundle[rawBundle] = RunningAudioApp(
-                bundleID: rawBundle,
-                pid: proc.pid,
-                displayName: fallbackName,
-                icon: running?.icon,
-                processObjectID: proc.objectID,
-                isPlayingAudio: true
-            )
+            ownerByObjectID[proc.objectID] = rawBundle
+            if byBundle[rawBundle] == nil, fallbackOwnerMetadata[rawBundle] == nil {
+                let running = NSRunningApplication(processIdentifier: proc.pid)
+                let fallbackName = cleanDisplayName(running?.localizedName ?? friendlyNameFromBundleID(rawBundle))
+                fallbackOwnerMetadata[rawBundle] = (proc.pid, fallbackName, running?.icon)
+            }
+        }
+
+        let groups = ProcessAttribution.group(processes: discovered) { proc in
+            ownerByObjectID[proc.objectID]
+        }
+
+        for (owner, group) in groups {
+            if var existing = byBundle[owner] {
+                existing.processObjectIDs = group.processObjectIDs
+                existing.isPlayingAudio = group.isPlaying
+                byBundle[owner] = existing
+            } else if let meta = fallbackOwnerMetadata[owner] {
+                byBundle[owner] = RunningAudioApp(
+                    bundleID: owner,
+                    pid: meta.pid,
+                    displayName: meta.displayName,
+                    icon: meta.icon,
+                    processObjectIDs: group.processObjectIDs,
+                    isPlayingAudio: group.isPlaying
+                )
+            }
+        }
+
+        // Preserve the previous behavior of resolving a process object for regular
+        // apps that have not produced an audio process object yet.
+        for (bundleID, app) in regularAppByBundle {
+            guard var existing = byBundle[bundleID], existing.processObjectIDs.isEmpty else { continue }
+            if let objectID = translatePIDToProcessObject(app.processIdentifier),
+               objectID != AudioObjectID(kAudioObjectUnknown) {
+                existing.processObjectIDs = [objectID]
+                byBundle[bundleID] = existing
+            }
         }
 
         let sorted = byBundle.values.sorted {
@@ -196,8 +218,9 @@ extension AudioTapEngine {
 
         let liveBundleIDs = Set(sorted.map(\.bundleID))
         for bundleID in Array(activeTaps.keys) where !liveBundleIDs.contains(bundleID) {
-            stopTap(for: bundleID)
+            stopTap(for: bundleID, refreshGlobalExclusions: false)
         }
+        refreshGlobalTapExclusionsIfNeeded()
     }
 
     // MARK: - Helper & Sub-Process App Attribution (Matches SoundSource)
@@ -427,6 +450,21 @@ extension AudioTapEngine {
             return nil
         }
         return processObjectID
+    }
+
+    func isProcessObjectAlive(_ objectID: AudioObjectID) -> Bool {
+        guard objectID != AudioObjectID(kAudioObjectUnknown) else { return false }
+        var pid: pid_t = 0
+        var size = UInt32(MemoryLayout<pid_t>.size)
+        var address = AudioObjectPropertyAddress(
+            mSelector: kAudioProcessPropertyPID,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        guard AudioObjectGetPropertyData(objectID, &address, 0, nil, &size, &pid) == noErr else {
+            return false
+        }
+        return pid > 0
     }
 
     func getDefaultDeviceID(selector: AudioObjectPropertySelector) -> AudioObjectID {
