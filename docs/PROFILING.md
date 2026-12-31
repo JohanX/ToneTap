@@ -44,6 +44,14 @@ improvement for optimizations that are accepted. At 48 kHz a 512-frame block is
 
 ## After-item measurements
 
+### F21 — Lazy HUD creation
+
+- `VolumeHUDController` is no longer created in `bindMediaKeys` at launch; it is
+  instantiated by `ensureVolumeHUDController()` on the first media-key action or
+  when software-volume mode becomes active. Idle launches without software
+  volume avoid creating the panel/SwiftUI hosting view. Build verified; idle
+  launch memory/CPU capture remains part of manual UI validation.
+
 ### F20 — Status item dedupe/caching
 
 - Cached the two menu-bar symbol images and title font; removed redundant

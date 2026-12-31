@@ -207,17 +207,25 @@ final class ToneTapAppDelegate: NSObject, NSApplicationDelegate {
             .store(in: &cancellables)
     }
 
-    private func bindMediaKeys() {
-        let hud = VolumeHUDController()
-        volumeHUDController = hud
+    /// Creates the HUD panel/controller only when it is first needed: either a
+    /// media-key action must show it or software-volume mode becomes active.
+    private func ensureVolumeHUDController() -> VolumeHUDController {
+        if let volumeHUDController {
+            return volumeHUDController
+        }
+        let controller = VolumeHUDController()
+        volumeHUDController = controller
+        return controller
+    }
 
+    private func bindMediaKeys() {
         let monitor = MediaKeyMonitor(
             onActions: { [weak self] actions in
                 guard let self else { return }
                 for action in actions {
                     self.engine.handleVolumeKey(action)
                 }
-                self.volumeHUDController?.show(
+                self.ensureVolumeHUDController().show(
                     volume: self.engine.masterVolume,
                     muted: self.engine.masterMuted,
                     deviceName: self.engine.defaultOutputDevice?.name ?? "Volume"
@@ -233,9 +241,12 @@ final class ToneTapAppDelegate: NSObject, NSApplicationDelegate {
         mediaKeyMonitor = monitor
 
         engine.$softwareVolumeActive
-            .receive(on: DispatchQueue.main)
             .sink { [weak self] active in
-                self?.mediaKeyMonitor?.setIntercepting(active)
+                guard let self else { return }
+                if active {
+                    _ = self.ensureVolumeHUDController()
+                }
+                self.mediaKeyMonitor?.setIntercepting(active)
             }
             .store(in: &cancellables)
     }
