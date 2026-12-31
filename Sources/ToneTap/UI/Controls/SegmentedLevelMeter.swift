@@ -20,17 +20,16 @@ struct SegmentedLevelMeter: View {
     }
 }
 
-/// Observes only the row-scoped meter model so 11 Hz level changes do not
-/// re-evaluate the parent ToneTap window view or the side drawer.
+/// Observes only one row's meter model so level changes for an app invalidate
+/// just that app's meter, never sibling rows or the parent window view.
 struct AppLevelMeterView: View {
-    @ObservedObject var meterLevels: MeterLevelsModel
-    let bundleID: String
+    @ObservedObject var row: MeterRowModel
     let muted: Bool
     let palette: ToneTapPalette
 
     var body: some View {
         SegmentedLevelMeter(
-            activeSegments: meterLevels.activeSegments(for: bundleID),
+            activeSegments: row.activeSegments,
             muted: muted,
             palette: palette
         )

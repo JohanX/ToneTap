@@ -28,40 +28,57 @@ struct EnergyPolicyTests {
         #expect(quantized == ["playing": 2, "loud": 8])
     }
 
-    @Test("Meter model publishes only when visible segments change")
+    @Test("Meter rows publish independently only when their segments change")
     @MainActor
     func meterModelSuppressesUnchangedUpdates() {
         let model = MeterLevelsModel()
-        var changes = 0
-        let cancellable = model.objectWillChange.sink { changes += 1 }
-        defer { cancellable.cancel() }
+        let appRow = model.row(for: "app")
+        let otherRow = model.row(for: "other")
+        var appChanges = 0
+        var otherChanges = 0
+        let appCancellable = appRow.objectWillChange.sink { appChanges += 1 }
+        let otherCancellable = otherRow.objectWillChange.sink { otherChanges += 1 }
+        defer {
+            appCancellable.cancel()
+            otherCancellable.cancel()
+        }
 
         #expect(model.activeSegments(for: "app") == 0)
 
-        model.update(rawLevels: ["app": 0.25])
-        #expect(changes == 1)
+        model.update(rawLevels: ["app": 0.25, "other": 0.5])
+        #expect(appChanges == 1)
+        #expect(otherChanges == 1)
         #expect(model.activeSegments(for: "app") == 2)
 
         // Raw level changes within the same segment bucket must not invalidate UI.
-        model.update(rawLevels: ["app": 0.27])
-        #expect(changes == 1)
-        model.update(rawLevels: ["app": 0.25])
-        #expect(changes == 1)
+        model.update(rawLevels: ["app": 0.27, "other": 0.5])
+        #expect(appChanges == 1)
+        #expect(otherChanges == 1)
+        model.update(rawLevels: ["app": 0.25, "other": 0.5])
+        #expect(appChanges == 1)
+        #expect(otherChanges == 1)
 
-        model.update(rawLevels: ["app": 0.0])
-        #expect(changes == 2)
+        // Only the changed row publishes; sibling rows stay untouched.
+        model.update(rawLevels: ["app": 0.25, "other": 0.8])
+        #expect(appChanges == 1)
+        #expect(otherChanges == 2)
+
+        model.update(rawLevels: ["app": 0.0, "other": 0.8])
+        #expect(appChanges == 2)
+        #expect(otherChanges == 2)
         #expect(model.activeSegments(for: "app") == 0)
 
-        // Clearing an already-empty model or setting zero is a no-op.
+        // Clearing an already-empty row or setting zero is a no-op.
         model.clear()
         model.setLevel(0, for: "app")
-        #expect(changes == 2)
+        #expect(appChanges == 2)
 
         model.setLevel(1.0, for: "app")
-        #expect(changes == 3)
+        #expect(appChanges == 3)
         #expect(model.activeSegments(for: "app") == 8)
         model.setLevel(1.0, for: "app")
-        #expect(changes == 3)
+        #expect(appChanges == 3)
+        #expect(model.levels == ["app": 8])
     }
 
     @Test("Playing-state polling runs only when visible or configured work exists")

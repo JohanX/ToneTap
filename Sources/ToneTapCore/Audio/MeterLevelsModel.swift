@@ -36,40 +36,74 @@ public enum MeterLevelQuantizer {
     }
 }
 
-/// Row-scoped observable meter state. Deliberately separate from
-/// `AudioTapEngine` so meter updates never invalidate unrelated engine views.
+/// Observes one app row's quantized meter. Only this row is invalidated when
+/// its own visible segments change; other rows and parent views stay idle.
 @MainActor
-public final class MeterLevelsModel: ObservableObject {
-    @Published public private(set) var levels: [String: Int] = [:]
+public final class MeterRowModel: ObservableObject {
+    @Published public private(set) var activeSegments: Int
+
+    public init(activeSegments: Int = 0) {
+        self.activeSegments = activeSegments
+    }
+
+    func update(activeSegments newValue: Int) {
+        guard activeSegments != newValue else { return }
+        activeSegments = newValue
+    }
+}
+
+/// Stores per-bundle row models. Each row publishes independently so 11 Hz
+/// updates for one app do not invalidate every other app's meter view.
+@MainActor
+public final class MeterLevelsModel {
+    private var rows: [String: MeterRowModel] = [:]
 
     public init() {}
 
+    public func row(for bundleID: String) -> MeterRowModel {
+        if let existing = rows[bundleID] {
+            return existing
+        }
+        let row = MeterRowModel()
+        rows[bundleID] = row
+        return row
+    }
+
     public func activeSegments(for bundleID: String) -> Int {
-        levels[bundleID] ?? 0
+        rows[bundleID]?.activeSegments ?? 0
+    }
+
+    /// Snapshot of non-zero quantized levels, retained for diagnostics/tests.
+    public var levels: [String: Int] {
+        var result: [String: Int] = [:]
+        for (bundleID, row) in rows where row.activeSegments > 0 {
+            result[bundleID] = row.activeSegments
+        }
+        return result
     }
 
     public func update(rawLevels: [String: Float]) {
         let next = MeterLevelQuantizer.activeSegments(for: rawLevels)
-        guard next != levels else { return }
-        levels = next
+        for (bundleID, row) in rows {
+            row.update(activeSegments: next[bundleID] ?? 0)
+        }
+        for (bundleID, value) in next where rows[bundleID] == nil {
+            rows[bundleID] = MeterRowModel(activeSegments: value)
+        }
     }
 
     public func setLevel(_ rawLevel: Float, for bundleID: String) {
         let active = MeterLevelQuantizer.activeSegments(for: rawLevel)
-        if active == 0 {
-            guard levels[bundleID] != nil else { return }
-            var next = levels
-            next.removeValue(forKey: bundleID)
-            levels = next
-        } else if levels[bundleID] != active {
-            var next = levels
-            next[bundleID] = active
-            levels = next
+        if let row = rows[bundleID] {
+            row.update(activeSegments: active)
+        } else if active > 0 {
+            rows[bundleID] = MeterRowModel(activeSegments: active)
         }
     }
 
     public func clear() {
-        guard !levels.isEmpty else { return }
-        levels = [:]
+        for row in rows.values {
+            row.update(activeSegments: 0)
+        }
     }
 }

@@ -161,8 +161,8 @@ Priority counts: **P0 = 2**, **P1 = 13**, **P2 = 13**, **P3 = 6**.
   - Finish baseline from Phase 0 if not done; define thresholds with maintainer; require before/after numbers for every item below; if an item shows negligible measured impact, defer/drop the optimization part (except mandatory correctness parts). See §5.5 for metric list.
 - [x] **F15 — EQ curve caching/optimization + Magic Boost parity** (P2, M) — **DONE**
   - `magicBoost` added to `EQResponse.responseDB`/`responseCurveDB` (bypass returns boost only; enabled adds boost + preamp/bands/HPF) and passed from side panel; graph split into `Equatable` child keyed on DSP inputs/palette/drag/size so unrelated engine updates skip recompute; trig hoisted per curve point; parity tests for bypass/enabled graph vs DSP; baseline/after recorded in `docs/PROFILING.md` (trig hoist negligible; caching structural).
-- [ ] **F16 — Per-row meter observables** (P2, M)
-  - Per-bundleID row model/published value; only changed rows publish. Measure UI CPU while panel open with multiple apps.
+- [x] **F16 — Per-row meter observables** (P2, M) — **DONE**
+  - `MeterLevelsModel` owns per-bundleID `MeterRowModel` observables; `AppLevelMeterView` observes only its row; test verifies sibling rows do not publish on another row's change; manual UI CPU capture remains on the validation checklist (`docs/PROFILING.md`).
 - [ ] **F17 — Real-time callback hot path** (P2, M/L)
   - Coordinate with `U1` layouts. Remove redundant `memset` on fully-written paths; `vDSP_maxmgv` peak + skip limiter loop below threshold; vectorize limiter on over-threshold tail; prebuild flat `UnsafeMutablePointer` setup/delay tables in `configure()`. Validate RT safety (no alloc/locks/logging) + callback timing/missed cycles via Instruments. Drop/defer micro-optimizations if measured negligible.
 - [ ] **F20 — Status item dedupe/caching** (P2, S)
@@ -365,4 +365,5 @@ Update this log after each committed fix so work can resume after an interruptio
 | F12 + F19 listener identity/retry | Done | `03e2712` | Device UID in listener identity; planner tracks desired vs installed, failed add/remove stays pending and retries (poll cadence included); UID reuse + install/removal failure tests; 91 tests pass |
 | F18 device refresh empty/failure | Done | `457cb2f` | Zero-size/empty query reconciles empty devices/defaults/observers; query errors log+surface and clear stale state; recovery clears query error; policy tests; 93 tests pass |
 | U5 profiling gate started | In progress | — | `ToneTapBench` added (`Swift run -c release ToneTapBench`); baseline captured in `docs/PROFILING.md`; runtime/UI CoreAudio metrics require manual macOS validation |
-| F15 EQ curve/Magic Boost | Done | (this commit) | Magic Boost parity in response/curve + view; Equatable curve child caches recompute; trig hoisted; tests added; bench ~9.1→9.3 µs (noise; caching structural); 94 tests pass |
+| F15 EQ curve/Magic Boost | Done | `64f6c01` | Magic Boost parity in response/curve + view; Equatable curve child caches recompute; trig hoisted; tests added; bench ~9.1→9.3 µs (noise; caching structural); 94 tests pass |
+| F16 per-row meters | Done | (this commit) | Per-bundleID `MeterRowModel` observables; UI meters observe only their row; publication isolation test added; manual Instruments UI capture pending; 94 tests pass |

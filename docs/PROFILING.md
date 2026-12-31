@@ -44,6 +44,15 @@ improvement for optimizations that are accepted. At 48 kHz a 512-frame block is
 
 ## After-item measurements
 
+### F16 — Per-row meter observables
+
+- Structural change: `MeterLevelsModel` now owns a `MeterRowModel` per bundle ID
+  and `AppLevelMeterView` observes only its own row model. A/B row publication
+  test verifies that changing one app's segments emits only that row's
+  `objectWillChange` (sibling row count unchanged); quantizer microbenchmark
+  unchanged (~1.45 µs for 50 apps). Manual Instruments UI-open CPU capture
+  remains required per the manual checklist.
+
 ### F15 — EQ curve caching + Magic Boost parity
 
 - Correctness: `EQResponse.responseDB`/`responseCurveDB` now include Magic Boost

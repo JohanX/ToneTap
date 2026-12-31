@@ -480,8 +480,7 @@ struct ToneTapMainWindowView: View {
                                 }
                             }
                             AppLevelMeterView(
-                                meterLevels: engine.meterLevels,
-                                bundleID: app.bundleID,
+                                row: engine.meterLevels.row(for: app.bundleID),
                                 muted: s.muted,
                                 palette: p
                             )
