@@ -289,6 +289,7 @@ struct ToneTapSideWindowView: View {
                 preampDB: s.preampDB,
                 enabled: s.eqEnabled,
                 highPassHz: s.highPassHz,
+                magicBoost: s.magicBoost,
                 palette: p,
                 onBandChange: { idx, db in
                     engine.updateSettings(for: app.bundleID) {

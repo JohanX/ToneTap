@@ -7,7 +7,8 @@ let package = Package(
         .macOS("26.0")
     ],
     products: [
-        .executable(name: "ToneTap", targets: ["ToneTap"])
+        .executable(name: "ToneTap", targets: ["ToneTap"]),
+        .executable(name: "ToneTapBench", targets: ["ToneTapBench"])
     ],
     targets: [
         .target(
@@ -30,6 +31,11 @@ let package = Package(
                 .linkedFramework("SwiftUI"),
                 .linkedFramework("Combine")
             ]
+        ),
+        .executableTarget(
+            name: "ToneTapBench",
+            dependencies: ["ToneTapCore"],
+            path: "Sources/ToneTapBench"
         ),
         .testTarget(
             name: "ToneTapCoreTests",

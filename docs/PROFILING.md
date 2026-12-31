@@ -1,0 +1,77 @@
+# Profiling Baseline & Gate (U5)
+
+Measurement discipline for Phase 3 (`F15`–`F24`): every performance change
+reports before/after numbers. Correctness changes (notably `F15` Magic Boost
+response parity) are mandatory regardless of measured impact. Changes that show
+no meaningful improvement are kept only when they simplify correctness or are
+reverted/deferred.
+
+## Environment
+
+- Host: macOS arm64 (Darwin), Swift 6 release build (`swift run -c release ToneTapBench`).
+- Headless CLI environment: no interactive GUI session, no audio hardware
+  capture, and no System Audio Recording/Accessibility grants.
+- Baseline captured before `F15`–`F24` edits (after Phase 1/2 fixes, commit
+  `457cb2f`).
+
+## Command
+
+```bash
+swift run -c release ToneTapBench 2000
+```
+
+`Sources/ToneTapBench/main.swift` measures deterministic pure/hot paths:
+EQ response curve, real-time `EQProcessor.process` (quiet, bypassed, and
+overdriven/limiter path), meter quantization, live process-map resolution, and
+persistence save+load.
+
+## Baseline (before Phase 3)
+
+| Microbenchmark | Result |
+|---|---|
+| `EQResponse.responseCurveDB` (73 points) | 9.1 µs/call |
+| `EQProcessor.process` 10-band+HPF, 512 frames | 56.0 µs/block (~109 ns/frame) |
+| `EQProcessor.process` bypassed, 512 frames | 1.52 µs/block |
+| `EQProcessor.process` overdriven/limiter, 512 frames | 57.5 µs/block |
+| `MeterLevelQuantizer.activeSegments` 50 apps | 1.43 µs/call |
+| `ProcessObjectResolution.resolve` 100 candidates | 5.96 µs/call |
+| Persistence save+load, 20 app settings | 463 µs/cycle |
+
+Acceptance thresholds for microbenchmarks: no hot-path regression beyond
+measurement noise (~10%) unless traded for a correctness fix, and documented
+improvement for optimizations that are accepted. At 48 kHz a 512-frame block is
+10.67 ms of audio; the 56 µs block cost is ~0.5% of real-time budget.
+
+## After-item measurements
+
+### F15 — EQ curve caching + Magic Boost parity
+
+- Correctness: `EQResponse.responseDB`/`responseCurveDB` now include Magic Boost
+  in both bypassed and enabled states; `EqCurveCanvas` passes `magicBoost` and
+  splits the graph into an `Equatable` child so the curve recomputes only on
+  DSP-input/palette/drag/size changes (not on unrelated engine updates).
+- Microbenchmark: `EQResponse.responseCurveDB` 73 pts: 9.1 µs before → 9.3 µs
+  after (within run-to-run noise; trig hoisting alone is negligible). The
+  accepted benefit is avoiding recomputation in SwiftUI body evaluation; the
+  trig hoist is retained for clarity with no regression.
+
+## Metrics that require the real macOS app (manual)
+
+These cannot be measured from a headless test runner and must be captured on a
+Mac with audio hardware/permissions using Instruments or `sample`/Activity
+Monitor; record results in the validation matrix (`docs/LIFECYCLE_VALIDATION.md`):
+
+- Main-thread responsiveness with many audio processes.
+- Process discovery/refresh duration; refresh requests vs executions in bursts
+  (`F23`/`F24` change these code paths).
+- CPU idle / one tap / several taps; UI open vs closed; rapid EQ slider drag
+  (`F15`/`F16`/`F17`/`F20`/`F21`).
+- Callback execution time and missed-cycle/deadline counters
+  (Instruments/CoreAudio diagnostics).
+- Global tap recreation cost on exclusion change; memory growth across repeated
+  start/stop cycles (`U3`).
+
+For UI/perf items (`F16`, `F20`, `F21`, `F24`), deterministic unit tests assert
+the structural behavior (publication counts, caching/lazy creation, probe
+counts). Manual Instruments captures remain a required validation step before
+release.

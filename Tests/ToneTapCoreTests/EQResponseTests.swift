@@ -61,11 +61,13 @@ private func referenceResponseDB(
     preampDB: Float,
     highPassHz: Float,
     enabled: Bool,
-    sampleRate: Double
+    sampleRate: Double,
+    magicBoost: Bool = false
 ) -> Double {
-    guard enabled else { return 0 }
+    let boost = magicBoost ? Double(EQProcessor.magicBoostDB) : 0
+    guard enabled else { return boost }
     let rate = max(8_000, sampleRate)
-    var total = Double(max(-12.0, min(12.0, preampDB)))
+    var total = Double(max(-12.0, min(12.0, preampDB))) + boost
     for (index, center) in EQProcessor.frequencies.enumerated() {
         let raw = index < bandsDB.count ? bandsDB[index] : 0
         let gain = Double(max(-12.0, min(12.0, raw)))
@@ -83,15 +85,17 @@ private func referenceResponseDB(
 private func processGain(
     configuration: (bandsDB: [Float], preampDB: Float, highPassHz: Float),
     frequency: Double,
-    sampleRate: Double = 48_000
+    sampleRate: Double = 48_000,
+    enabled: Bool = true,
+    magicBoost: Bool = false
 ) -> Double {
     let processor = EQProcessor(sampleRate: sampleRate)
     processor.configure(
         bandsDB: configuration.bandsDB,
         preampDB: configuration.preampDB,
         highPassHz: configuration.highPassHz,
-        enabled: true,
-        magicBoost: false
+        enabled: enabled,
+        magicBoost: magicBoost
     )
     let frames = 9_600
     let measureFrames = 2_400
@@ -231,6 +235,93 @@ struct EQResponseTests {
         )
         #expect(curve.count == 73)
         #expect(curve.allSatisfy { $0 == 0 })
+    }
+
+    @Test("Magic Boost parity for bypassed and enabled graph/measured response")
+    func magicBoostParity() {
+        let boost = Double(EQProcessor.magicBoostDB)
+        let config: (bandsDB: [Float], preampDB: Float, highPassHz: Float) = (
+            bandsDB: representativeBands,
+            preampDB: -2.0,
+            highPassHz: 120.0
+        )
+
+        // Bypassed EQ still shows Magic Boost; preamp/bands/HPF stay excluded.
+        let bypassed = EQResponse.responseDB(
+            freq: 1_000,
+            bandsDB: config.bandsDB,
+            preampDB: 6,
+            highPassHz: 180,
+            enabled: false,
+            magicBoost: true
+        )
+        #expect(abs(bypassed - boost) < 1e-9)
+        let bypassedCurve = EQResponse.responseCurveDB(
+            bandsDB: config.bandsDB,
+            preampDB: 6,
+            highPassHz: 180,
+            enabled: false,
+            steps: 72,
+            magicBoost: true
+        )
+        #expect(bypassedCurve.count == 73)
+        #expect(bypassedCurve.allSatisfy { abs($0 - boost) < 1e-9 })
+
+        // Enabled EQ adds boost on top of preamp/bands/HPF and matches DSP.
+        for frequency in [40.0, 120.0, 1_000.0, 4_000.0, 8_000.0] {
+            let withoutBoost = EQResponse.responseDB(
+                freq: frequency,
+                bandsDB: config.bandsDB,
+                preampDB: config.preampDB,
+                highPassHz: config.highPassHz,
+                enabled: true,
+                magicBoost: false
+            )
+            let withBoost = EQResponse.responseDB(
+                freq: frequency,
+                bandsDB: config.bandsDB,
+                preampDB: config.preampDB,
+                highPassHz: config.highPassHz,
+                enabled: true,
+                magicBoost: true
+            )
+            #expect(abs(withBoost - (withoutBoost + boost)) < 1e-9)
+            let measured = processGain(
+                configuration: config,
+                frequency: frequency,
+                enabled: true,
+                magicBoost: true
+            )
+            #expect(abs(withBoost - measured) < 0.15)
+        }
+
+        let curveNoBoost = EQResponse.responseCurveDB(
+            bandsDB: config.bandsDB,
+            preampDB: config.preampDB,
+            highPassHz: config.highPassHz,
+            enabled: true,
+            steps: 72,
+            magicBoost: false
+        )
+        let curveWithBoost = EQResponse.responseCurveDB(
+            bandsDB: config.bandsDB,
+            preampDB: config.preampDB,
+            highPassHz: config.highPassHz,
+            enabled: true,
+            steps: 72,
+            magicBoost: true
+        )
+        for index in curveNoBoost.indices {
+            #expect(abs(curveWithBoost[index] - (curveNoBoost[index] + boost)) < 1e-9)
+        }
+
+        let measuredBypassBoost = processGain(
+            configuration: config,
+            frequency: 1_000,
+            enabled: false,
+            magicBoost: true
+        )
+        #expect(abs(measuredBypassBoost - boost) < 0.05)
     }
 
     @Test("High-pass stage, extreme settings, frequency edges, and sample rates")

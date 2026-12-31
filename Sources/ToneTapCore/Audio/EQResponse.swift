@@ -12,17 +12,34 @@ public enum EQResponse {
     /// Magnitude in dB of a single normalized biquad section
     /// `H(z) = (b0 + b1 z^-1 + b2 z^-2) / (1 + a1 z^-1 + a2 z^-2)`.
     public static func magnitudeDB(coefficients: [Double], omega: Double) -> Double {
+        let cos1 = cos(omega)
+        let sin1 = sin(omega)
+        let cos2 = cos(2.0 * omega)
+        let sin2 = sin(2.0 * omega)
+        return magnitudeDB(
+            coefficients: coefficients,
+            cos1: cos1,
+            sin1: sin1,
+            cos2: cos2,
+            sin2: sin2
+        )
+    }
+
+    /// Evaluates one section with trig terms already computed for the point, so
+    /// each curve point computes sin/cos once instead of once per active band.
+    private static func magnitudeDB(
+        coefficients: [Double],
+        cos1: Double,
+        sin1: Double,
+        cos2: Double,
+        sin2: Double
+    ) -> Double {
         guard coefficients.count == 5 else { return 0 }
         let b0 = coefficients[0]
         let b1 = coefficients[1]
         let b2 = coefficients[2]
         let a1 = coefficients[3]
         let a2 = coefficients[4]
-
-        let cos1 = cos(omega)
-        let sin1 = sin(omega)
-        let cos2 = cos(2.0 * omega)
-        let sin2 = sin(2.0 * omega)
 
         let numReal = b0 + b1 * cos1 + b2 * cos2
         let numImag = -(b1 * sin1 + b2 * sin2)
@@ -35,28 +52,45 @@ public enum EQResponse {
         return 20.0 * log10(numerator / denominator)
     }
 
-    /// Response in dB at one frequency for the same enabled bands, preamp, and
-    /// high-pass stage applied by `EQProcessor`. Bypassed EQ returns 0 dB.
+    private static func boostDB(magicBoost: Bool) -> Double {
+        magicBoost ? Double(EQProcessor.magicBoostDB) : 0.0
+    }
+
+    /// Response in dB at one frequency for the same enabled bands, preamp,
+    /// high-pass, and Magic Boost stages applied by `EQProcessor`. Bypassed EQ
+    /// omits bands/preamp/high-pass but still includes Magic Boost when enabled.
     public static func responseDB(
         freq: Double,
         bandsDB: [Float],
         preampDB: Float,
         highPassHz: Float,
         enabled: Bool,
-        sampleRate: Double = defaultSampleRate
+        sampleRate: Double = defaultSampleRate,
+        magicBoost: Bool = false
     ) -> Double {
-        guard enabled else { return 0 }
+        let boost = boostDB(magicBoost: magicBoost)
+        guard enabled else { return boost }
         let rate = max(8_000, sampleRate)
         let omega = angularFrequency(for: freq, sampleRate: rate)
+        let cos1 = cos(omega)
+        let sin1 = sin(omega)
+        let cos2 = cos(2.0 * omega)
+        let sin2 = sin(2.0 * omega)
         let setup = filterSections(
             bandsDB: bandsDB,
             preampDB: preampDB,
             highPassHz: highPassHz,
             sampleRate: rate
         )
-        var total = setup.preampDB
+        var total = setup.preampDB + boost
         for coefficients in setup.sections {
-            total += magnitudeDB(coefficients: coefficients, omega: omega)
+            total += magnitudeDB(
+                coefficients: coefficients,
+                cos1: cos1,
+                sin1: sin1,
+                cos2: cos2,
+                sin2: sin2
+            )
         }
         return total
     }
@@ -69,11 +103,13 @@ public enum EQResponse {
         highPassHz: Float,
         enabled: Bool,
         sampleRate: Double = defaultSampleRate,
-        steps: Int = 72
+        steps: Int = 72,
+        magicBoost: Bool = false
     ) -> [Double] {
         let stepCount = max(1, steps)
+        let boost = boostDB(magicBoost: magicBoost)
         guard enabled else {
-            return Array(repeating: 0.0, count: stepCount + 1)
+            return Array(repeating: boost, count: stepCount + 1)
         }
         let rate = max(8_000, sampleRate)
         let setup = filterSections(
@@ -87,9 +123,19 @@ public enum EQResponse {
             let norm = Double(index) / Double(stepCount)
             let freq = minPlotFrequency * pow(ratio, norm)
             let omega = angularFrequency(for: freq, sampleRate: rate)
-            var total = setup.preampDB
+            let cos1 = cos(omega)
+            let sin1 = sin(omega)
+            let cos2 = cos(2.0 * omega)
+            let sin2 = sin(2.0 * omega)
+            var total = setup.preampDB + boost
             for coefficients in setup.sections {
-                total += magnitudeDB(coefficients: coefficients, omega: omega)
+                total += magnitudeDB(
+                    coefficients: coefficients,
+                    cos1: cos1,
+                    sin1: sin1,
+                    cos2: cos2,
+                    sin2: sin2
+                )
             }
             return total
         }

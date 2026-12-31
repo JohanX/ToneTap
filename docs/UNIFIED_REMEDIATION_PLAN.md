@@ -159,8 +159,8 @@ Priority counts: **P0 = 2**, **P1 = 13**, **P2 = 13**, **P3 = 6**.
 
 - [ ] **U5 — Profiling gate & before/after measurement** (P2, M — new, external §9)
   - Finish baseline from Phase 0 if not done; define thresholds with maintainer; require before/after numbers for every item below; if an item shows negligible measured impact, defer/drop the optimization part (except mandatory correctness parts). See §5.5 for metric list.
-- [ ] **F15 — EQ curve caching/optimization + Magic Boost parity** (P2, M)
-  - Mandatory: add `magicBoost` to `EQResponse.responseDB`/`responseCurveDB` (boost active in bypass and enabled; preamp only when enabled) and pass from `EqCurveCanvas`; tests for bypass+boost/enabled+boost. Performance (measured): cache curve in `@State`/Equatable child, recompute only on DSP inputs; hoist trig out of section loop.
+- [x] **F15 — EQ curve caching/optimization + Magic Boost parity** (P2, M) — **DONE**
+  - `magicBoost` added to `EQResponse.responseDB`/`responseCurveDB` (bypass returns boost only; enabled adds boost + preamp/bands/HPF) and passed from side panel; graph split into `Equatable` child keyed on DSP inputs/palette/drag/size so unrelated engine updates skip recompute; trig hoisted per curve point; parity tests for bypass/enabled graph vs DSP; baseline/after recorded in `docs/PROFILING.md` (trig hoist negligible; caching structural).
 - [ ] **F16 — Per-row meter observables** (P2, M)
   - Per-bundleID row model/published value; only changed rows publish. Measure UI CPU while panel open with multiple apps.
 - [ ] **F17 — Real-time callback hot path** (P2, M/L)
@@ -363,4 +363,6 @@ Update this log after each committed fix so work can resume after an interruptio
 | F9 ephemeral pid settings | Done | `6549793` | `pid.*` fallback keys excluded from persistence/load and pruned on process exit with meter cleanup; test covers save/load filtering and PID reuse; 89 tests pass |
 | F10 live process map | Done | `18436e5` | Fresh objectID→PID map + per-app process PID metadata; resolution rejects mismatched/reused IDs without per-candidate HAL queries; PID-reuse and equality tests; 90 tests pass |
 | F12 + F19 listener identity/retry | Done | `03e2712` | Device UID in listener identity; planner tracks desired vs installed, failed add/remove stays pending and retries (poll cadence included); UID reuse + install/removal failure tests; 91 tests pass |
-| F18 device refresh empty/failure | Done | (this commit) | Zero-size/empty query reconciles empty devices/defaults/observers; query errors log+surface and clear stale state; recovery clears query error; policy tests; 93 tests pass |
+| F18 device refresh empty/failure | Done | `457cb2f` | Zero-size/empty query reconciles empty devices/defaults/observers; query errors log+surface and clear stale state; recovery clears query error; policy tests; 93 tests pass |
+| U5 profiling gate started | In progress | — | `ToneTapBench` added (`Swift run -c release ToneTapBench`); baseline captured in `docs/PROFILING.md`; runtime/UI CoreAudio metrics require manual macOS validation |
+| F15 EQ curve/Magic Boost | Done | (this commit) | Magic Boost parity in response/curve + view; Equatable curve child caches recompute; trig hoisted; tests added; bench ~9.1→9.3 µs (noise; caching structural); 94 tests pass |
