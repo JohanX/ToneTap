@@ -210,7 +210,8 @@ final class ToneTapAppDelegate: NSObject, NSApplicationDelegate {
                 self.engine.handleVolumeKey(action)
                 self.volumeHUDController?.show(
                     volume: self.engine.masterVolume,
-                    muted: self.engine.masterMuted
+                    muted: self.engine.masterMuted,
+                    deviceName: self.engine.defaultOutputDevice?.name ?? "Volume"
                 )
             },
             onStatusChange: { [weak self] active, permissionRequired in
