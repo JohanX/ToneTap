@@ -1,17 +1,26 @@
 # Release Signing, Notarization & Entitlements (F4 follow-through)
 
-Local development keeps the simple ad-hoc hardened-runtime flow in
-`build-app.sh`:
+Local development uses `build-app.sh` with the hardened runtime. For stable
+local TCC permissions across rebuilds, create the local development signing
+identity once:
 
 ```bash
-./build-app.sh
-codesign -dv --verbose=4 build/ToneTap.app   # expect flags=0x10002(adhoc,runtime)
-codesign --verify --deep --strict build/ToneTap.app
+./Scripts/setup-dev-signing.sh   # creates user-trusted "ToneTap Local Dev" cert in login keychain
+./build-app.sh                   # auto-detects and signs with the local identity
+codesign -dv --verbose=4 build/ToneTap.app
+codesign -d -r- build/ToneTap.app  # designated requirement binds identifier + certificate leaf
 ```
 
-Ad-hoc builds still opt into the hardened runtime and deliberately do **not**
-add `disable-library-validation` or other weakening exceptions. Rebuilding an
-ad-hoc bundle changes its identity, so macOS may re-prompt for TCC permissions.
+`build-app.sh` falls back to ad-hoc signing when no local identity exists (or
+when `TONETAP_SIGN_IDENTITY` selects another identity). Ad-hoc builds still opt
+into the hardened runtime and deliberately do **not** add
+`disable-library-validation` or other weakening exceptions. Rebuilding an ad-hoc
+bundle changes its cdhash identity, so macOS TCC permissions become stale; the
+local development certificate keeps the designated requirement stable so
+Accessibility/System Audio Recording grants survive rebuilds. If an old ad-hoc
+grant is stale, reset it once with `tccutil reset Accessibility
+com.tonetap.macos` (and `AudioCapture`/`ListenEvent` as applicable) and grant
+again using the stably signed build.
 
 ## Entitlements audit
 

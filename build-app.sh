@@ -15,12 +15,30 @@ cp ".build/release/ToneTap" "$APP_DIR/Contents/MacOS/ToneTap"
 cp "Packaging/Info.plist" "$APP_DIR/Contents/Info.plist"
 chmod +x "$APP_DIR/Contents/MacOS/ToneTap"
 
-echo "Ad-hoc signing $APP_DIR with hardened runtime..."
+# Prefer a stable local development certificate so TCC permissions
+# (Accessibility / System Audio Recording) survive rebuilds. Ad-hoc signatures
+# change their cdhash each build and leave stale TCC grants. Set
+# TONETAP_SIGN_IDENTITY to override; otherwise fall back to ad-hoc when no local
+# identity has been created via Scripts/setup-dev-signing.sh.
+SIGN_IDENTITY="${TONETAP_SIGN_IDENTITY:-}"
+if [[ -z "$SIGN_IDENTITY" ]] && security find-identity -v -p codesigning 2>/dev/null | grep -Fq '"ToneTap Local Dev"'; then
+  SIGN_IDENTITY="ToneTap Local Dev"
+fi
+
+if [[ -n "$SIGN_IDENTITY" ]]; then
+  echo "Signing $APP_DIR with hardened runtime using '$SIGN_IDENTITY'..."
+else
+  echo "Ad-hoc signing $APP_DIR with hardened runtime..."
+fi
 # ToneTap holds System Audio Recording and Accessibility permissions; enabling
 # the hardened runtime prevents DYLD_INSERT_LIBRARIES injection from inheriting
 # those grants. Do not add disable-library-validation unless a real dependency
 # requires it.
-codesign --force --options runtime --sign - --timestamp=none "$APP_DIR"
+if [[ -n "$SIGN_IDENTITY" ]]; then
+  codesign --force --options runtime --sign "$SIGN_IDENTITY" --timestamp=none "$APP_DIR"
+else
+  codesign --force --options runtime --sign - --timestamp=none "$APP_DIR"
+fi
 codesign --verify --deep --strict "$APP_DIR"
 
 echo "Done! Launch with: open $APP_DIR"
