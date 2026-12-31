@@ -216,7 +216,7 @@ final class VolumeHUDController {
     }
 
     private func positionPanel() {
-        let screen = presentationScreen()
+        guard let screen = presentationScreen() else { return }
         let capsuleSize = appearance.capsuleSize
         let padding = Self.panelPadding
         let screenFrame = screen.frame
@@ -248,7 +248,7 @@ final class VolumeHUDController {
         panel.setFrameOrigin(panelOrigin)
     }
 
-    private func presentationScreen() -> NSScreen {
+    private func presentationScreen() -> NSScreen? {
         if let main = NSScreen.main {
             return main
         }
@@ -256,22 +256,30 @@ final class VolumeHUDController {
         if let pointerScreen = NSScreen.screens.first(where: { NSMouseInRect(mouse, $0.frame, false) }) {
             return pointerScreen
         }
-        return NSScreen.screens.first ?? NSScreen.main ?? NSScreen.screens[0]
+        return NSScreen.screens.first
     }
 
     // MARK: - Menu bar anchoring
 
     private func menuBarAnchorMidX(on screen: NSScreen) -> CGFloat? {
         guard AXIsProcessTrusted() else { return nil }
-        guard let controlCenter = NSWorkspace.shared.runningApplications.first(where: {
-            $0.bundleIdentifier == "com.apple.controlcenter"
-        }) else {
-            return nil
-        }
+        // Only trust Apple's Control Center at its system path; another local
+        // process can claim the bundle identifier but not the system location.
+        let controlCenter = NSWorkspace.shared.runningApplications.first(where: {
+            guard $0.bundleIdentifier == "com.apple.controlcenter",
+                  let bundlePath = $0.bundleURL?.standardizedFileURL.path else {
+                return false
+            }
+            return bundlePath == "/System/Library/CoreServices/ControlCenter.app"
+        })
+        guard let controlCenter else { return nil }
 
         let appElement = AXUIElementCreateApplication(controlCenter.processIdentifier)
-        guard let extrasValue = axValue(appElement, "AXExtrasMenuBar") else { return nil }
-        let extras = extrasValue as! AXUIElement
+        guard let extrasValue = axValue(appElement, "AXExtrasMenuBar"),
+              CFGetTypeID(extrasValue) == AXUIElementGetTypeID() else {
+            return nil
+        }
+        let extras = unsafeBitCast(extrasValue, to: AXUIElement.self)
         guard let children = axValue(extras, kAXChildrenAttribute) as? [AXUIElement] else {
             return nil
         }
@@ -316,15 +324,19 @@ final class VolumeHUDController {
 
     private func axFrame(_ element: AXUIElement) -> CGRect? {
         guard let positionValue = axValue(element, kAXPositionAttribute),
-              let sizeValue = axValue(element, kAXSizeAttribute) else {
+              let sizeValue = axValue(element, kAXSizeAttribute),
+              CFGetTypeID(positionValue) == AXValueGetTypeID(),
+              CFGetTypeID(sizeValue) == AXValueGetTypeID() else {
             return nil
         }
+        let position = unsafeBitCast(positionValue, to: AXValue.self)
+        let size = unsafeBitCast(sizeValue, to: AXValue.self)
         var origin = CGPoint.zero
-        var size = CGSize.zero
-        guard AXValueGetValue(positionValue as! AXValue, .cgPoint, &origin),
-              AXValueGetValue(sizeValue as! AXValue, .cgSize, &size) else {
+        var sizeValueOut = CGSize.zero
+        guard AXValueGetValue(position, .cgPoint, &origin),
+              AXValueGetValue(size, .cgSize, &sizeValueOut) else {
             return nil
         }
-        return CGRect(origin: origin, size: size)
+        return CGRect(origin: origin, size: sizeValueOut)
     }
 }
