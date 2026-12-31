@@ -122,7 +122,7 @@ Priority counts: **P0 = 2**, **P1 = 13**, **P2 = 13**, **P3 = 6**.
   - Add `highPassHz` to `EQPreset` (decode default `20` for backward compatibility), persist/save/apply it; ensure Flat resets HPF; align `resetAppEQ` enabled-state semantics with `applyPreset`.
 - [x] **F7 — Side drawer when selected app exits** (P1, S) — **DONE**
   - On `runningApps` update, reset stale `.app(bundleID)` drawer (or show explicit fallback with close button) and call `syncSidePanelVisibilityAndFrame()`; resync frame on content height changes.
-- [ ] **F11 — Retry required global software tap** (P1, S/M)
+- [x] **F11 — Retry required global software tap** (P1, S/M) — **DONE**
   - Refresh button, reconciliation, and (optionally with backoff) polling retry `applyMasterOutputState()` when software volume is required and `globalTapHandle == nil`.
 
 **Phase 1 exit criteria:** audio correct across hardware↔software transitions; HUD smooth under held volume keys; no AX force-cast traps; hardened runtime flag present; overdrive clamp holds through engine API; Flat clears HPF; quitting selected app closes drawer; permission-grant + Refresh recovers software volume.
@@ -353,4 +353,5 @@ Update this log after each committed fix so work can resume after an interruptio
 | F4 hardened runtime | Done | `0d72220` | `codesign --options runtime`; verified `flags=0x10002(adhoc,runtime)`; release docs tracked in Phase 4 |
 | F13 overdrive clamp | Done | `74fea12` | `AppAudioSettings.enforceVolumeRange()` applied in `updateSettings`, `updateVolume`, and persisted load; test added; 67 tests pass |
 | F6 preset/Flat HPF | Done | `ca3ba4c` | `EQPreset.highPassHz` with default 20 for legacy decode; `applyPreset`/`saveCustomPreset`/`resetEQ` include HPF; tests added; 69 tests pass |
-| F7 stale side drawer | Done | (this commit) | Reset drawer to `.none` when selected app leaves `runningApps`; fallback close UI; resync side panel frame on content height changes; 69 tests pass |
+| F7 stale side drawer | Done | `9627762` | Reset drawer to `.none` when selected app leaves `runningApps`; fallback close UI; resync side panel frame on content height changes; 69 tests pass |
+| F11 retry global tap | Done | (this commit) | Refresh button retries immediately; polling stays active and retries missing required tap with exponential backoff; policy test updated; 69 tests pass |

@@ -286,6 +286,7 @@ extension AudioTapEngine {
             hasConfiguredNonUnityApps: runningApps.contains {
                 !settings(for: $0.bundleID).isUnityPassThrough
             },
+            needsSoftwareTapRetry: needsRequiredGlobalSoftwareTap(),
             isShuttingDown: isShuttingDown
         )
     }
@@ -327,6 +328,7 @@ extension AudioTapEngine {
                 reconcileTap(for: app)
             }
         }
+        retryRequiredGlobalSoftwareTap(force: false)
     }
 
     func startMeteringLoop() {

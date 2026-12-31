@@ -44,6 +44,7 @@ struct ToneTapMainWindowView: View {
                 Button(action: {
                     engine.refreshDevices()
                     engine.refreshRunningApps()
+                    engine.retryGlobalSoftwareTapIfNeeded()
                 }) {
                     Image(systemName: "arrow.clockwise")
                         .font(.system(size: 11, weight: .medium))

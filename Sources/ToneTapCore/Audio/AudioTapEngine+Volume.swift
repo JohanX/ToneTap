@@ -397,8 +397,55 @@ extension AudioTapEngine {
         if let error = masterOutputController.lastError {
             lastError = error
         }
+        if let device, globalTapHandle?.targetDeviceUID == device.uid {
+            globalTapRetryAttempts = 0
+            nextGlobalTapRetryDate = nil
+        }
         refreshAppTapMasterProcessing()
         updateHardwareOutputObservers()
+        syncPollingState()
+    }
+
+    func requiredSoftwareTapMissing(for device: OutputAudioDevice) -> Bool {
+        let required = SoftwareVolumePolicy.requiresSoftwareVolume(
+            hasHardwareVolume: device.hasHardwareVolume,
+            forced: isSoftwareVolumeForced(for: device),
+            balance: masterBalance
+        )
+        return required && globalTapHandle?.targetDeviceUID != device.uid
+    }
+
+    func needsRequiredGlobalSoftwareTap() -> Bool {
+        guard !isShuttingDown, let device = defaultOutputDevice else { return false }
+        return requiredSoftwareTapMissing(for: device)
+    }
+
+    /// Explicit user refresh path: retry immediately regardless of backoff.
+    public func retryGlobalSoftwareTapIfNeeded() {
+        retryRequiredGlobalSoftwareTap(force: true)
+    }
+
+    /// Retries a failed/missing required global software tap. Polling uses the
+    /// backoff schedule so a denied permission does not cause repeated CoreAudio
+    /// tap creation attempts every poll tick.
+    func retryRequiredGlobalSoftwareTap(force: Bool) {
+        guard !isShuttingDown, let device = defaultOutputDevice else { return }
+        guard requiredSoftwareTapMissing(for: device) else {
+            globalTapRetryAttempts = 0
+            nextGlobalTapRetryDate = nil
+            return
+        }
+        if !force, let next = nextGlobalTapRetryDate, Date() < next { return }
+
+        applyMasterOutputState()
+        guard globalTapHandle?.targetDeviceUID != device.uid else {
+            globalTapRetryAttempts = 0
+            nextGlobalTapRetryDate = nil
+            return
+        }
+        globalTapRetryAttempts = min(globalTapRetryAttempts + 1, 6)
+        let delay = min(30.0, pow(2.0, Double(globalTapRetryAttempts)))
+        nextGlobalTapRetryDate = Date().addingTimeInterval(delay)
     }
 
     /// Master software volume/balance only applies to audio sent to the current

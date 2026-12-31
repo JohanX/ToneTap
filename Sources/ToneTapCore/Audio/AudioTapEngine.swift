@@ -80,6 +80,8 @@ public final class AudioTapEngine: ObservableObject {
     var hardwareObservationPlanner = HardwareOutputObservationPlanner()
     var hardwareEchoSuppressor = HardwareOutputEchoSuppressor()
     var selectedHardwareVolumeMechanism: HardwareVolumeMechanism?
+    var globalTapRetryAttempts = 0
+    var nextGlobalTapRetryDate: Date?
 
     @Published public internal(set) var outputDevices: [OutputAudioDevice] = []
     @Published public internal(set) var inputDevices: [InputAudioDevice] = []

@@ -8,9 +8,10 @@ public enum PlayingStatePollingPolicy {
         isMeteringActive: Bool,
         hasActiveTaps: Bool,
         hasConfiguredNonUnityApps: Bool,
+        needsSoftwareTapRetry: Bool = false,
         isShuttingDown: Bool = false
     ) -> Bool {
         guard !isShuttingDown else { return false }
-        return isMeteringActive || hasActiveTaps || hasConfiguredNonUnityApps
+        return isMeteringActive || hasActiveTaps || hasConfiguredNonUnityApps || needsSoftwareTapRetry
     }
 }

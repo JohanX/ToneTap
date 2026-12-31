@@ -86,6 +86,21 @@ struct EnergyPolicyTests {
             hasActiveTaps: false,
             hasConfiguredNonUnityApps: false
         ))
+        // A missing required global software tap must keep polling alive so it
+        // can retry after permission is granted.
+        #expect(PlayingStatePollingPolicy.shouldPoll(
+            isMeteringActive: false,
+            hasActiveTaps: false,
+            hasConfiguredNonUnityApps: false,
+            needsSoftwareTapRetry: true
+        ))
+        #expect(!PlayingStatePollingPolicy.shouldPoll(
+            isMeteringActive: false,
+            hasActiveTaps: false,
+            hasConfiguredNonUnityApps: false,
+            needsSoftwareTapRetry: true,
+            isShuttingDown: true
+        ))
         #expect(!PlayingStatePollingPolicy.shouldPoll(
             isMeteringActive: true,
             hasActiveTaps: true,
