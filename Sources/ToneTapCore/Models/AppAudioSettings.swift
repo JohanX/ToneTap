@@ -45,6 +45,22 @@ public struct AppAudioSettings: Codable, Equatable, Sendable {
         volume = max(0, min(maxGain, volume))
     }
 
+    public mutating func apply(preset: EQPreset) {
+        eqPresetID = preset.id
+        eqEnabled = true
+        preampDB = preset.preampDB
+        bandsDB = preset.bandsDB
+        highPassHz = preset.highPassHz
+    }
+
+    public mutating func resetEQ() {
+        eqPresetID = "flat"
+        eqEnabled = true
+        preampDB = 0
+        bandsDB = Array(repeating: 0, count: 10)
+        highPassHz = EQPreset.defaultHighPassHz
+    }
+
     public var isUnityPassThrough: Bool {
         let eqFlat = !eqEnabled || (
             abs(preampDB) < 0.05 &&

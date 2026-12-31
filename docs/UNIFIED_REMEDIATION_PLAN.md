@@ -118,7 +118,7 @@ Priority counts: **P0 = 2**, **P1 = 13**, **P2 = 13**, **P3 = 6**.
   - `build-app.sh`: `codesign --force --options runtime --sign - --timestamp=none "$APP_DIR"`. Do not add `disable-library-validation`. Verify with `codesign -dv --verbose=4`. Release-distribution/notarization documentation tracked in Phase 4.
 - [x] **F13 — Engine-level overdrive clamp** (P1, S) — **DONE**
   - When `overdriveEnabled == false`, clamp `volume` to `2.0` and report as gain change (not metadata-only); apply on load too. Test via engine/updateSettings path.
-- [ ] **F6 — Preset/Flat HPF consistency** (P1, S/M)
+- [x] **F6 — Preset/Flat HPF consistency** (P1, S/M) — **DONE**
   - Add `highPassHz` to `EQPreset` (decode default `20` for backward compatibility), persist/save/apply it; ensure Flat resets HPF; align `resetAppEQ` enabled-state semantics with `applyPreset`.
 - [ ] **F7 — Side drawer when selected app exits** (P1, S)
   - On `runningApps` update, reset stale `.app(bundleID)` drawer (or show explicit fallback with close button) and call `syncSidePanelVisibilityAndFrame()`; resync frame on content height changes.
@@ -351,4 +351,5 @@ Update this log after each committed fix so work can resume after an interruptio
 | F14 HUD hardening | Done | `0a37644` | CF type-ID checks replace force-casts; safe screen fallback; Control Center path verification; 66 tests pass |
 | F2 HUD anchor caching/coalescing | Done | `36db605` | Per-display AX anchor cache + visible-HUD reposition skip + notification invalidation; media-key actions batched per drain; 66 tests pass |
 | F4 hardened runtime | Done | `0d72220` | `codesign --options runtime`; verified `flags=0x10002(adhoc,runtime)`; release docs tracked in Phase 4 |
-| F13 overdrive clamp | Done | (this commit) | `AppAudioSettings.enforceVolumeRange()` applied in `updateSettings`, `updateVolume`, and persisted load; test added; 67 tests pass |
+| F13 overdrive clamp | Done | `74fea12` | `AppAudioSettings.enforceVolumeRange()` applied in `updateSettings`, `updateVolume`, and persisted load; test added; 67 tests pass |
+| F6 preset/Flat HPF | Done | (this commit) | `EQPreset.highPassHz` with default 20 for legacy decode; `applyPreset`/`saveCustomPreset`/`resetEQ` include HPF; tests added; 69 tests pass |

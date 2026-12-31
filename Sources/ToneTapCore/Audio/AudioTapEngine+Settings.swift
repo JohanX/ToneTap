@@ -105,19 +105,13 @@ extension AudioTapEngine {
 
     public func applyPreset(_ preset: EQPreset, to app: RunningAudioApp) {
         updateSettings(for: app.bundleID) { s in
-            s.eqPresetID = preset.id
-            s.eqEnabled = true
-            s.preampDB = preset.preampDB
-            s.bandsDB = preset.bandsDB
+            s.apply(preset: preset)
         }
     }
 
     public func resetAppEQ(_ app: RunningAudioApp) {
         updateSettings(for: app.bundleID) { s in
-            s.eqPresetID = "flat"
-            s.preampDB = 0
-            s.bandsDB = Array(repeating: 0, count: 10)
-            s.highPassHz = 20
+            s.resetEQ()
         }
     }
 
@@ -135,6 +129,7 @@ extension AudioTapEngine {
             name: trimmed,
             preampDB: s.preampDB,
             bandsDB: s.bandsDB,
+            highPassHz: s.highPassHz,
             isCustom: true
         )
         customPresets.append(preset)

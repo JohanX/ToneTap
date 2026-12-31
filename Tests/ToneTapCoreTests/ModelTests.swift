@@ -25,6 +25,7 @@ struct ModelTests {
         #expect(presets.first?.id == "flat")
         #expect(presets.allSatisfy { !$0.isCustom })
         #expect(presets.allSatisfy { $0.bandsDB.count == 10 })
+        #expect(presets.allSatisfy { $0.highPassHz == EQPreset.defaultHighPassHz })
         #expect(presets.allSatisfy { $0.bandsDB.allSatisfy { (-12...12).contains($0) } })
         #expect(presets.allSatisfy { (-12...12).contains($0.preampDB) })
 
@@ -93,6 +94,57 @@ struct ModelTests {
         settings.volume = .nan
         settings.enforceVolumeRange()
         #expect(settings.volume == 1.0)
+    }
+
+    @Test("Preset apply carries high-pass state and Flat resets it")
+    func presetHighPassConsistency() {
+        var settings = AppAudioSettings.standard
+        settings.highPassHz = 120
+        var preset = EQPreset(
+            id: "custom-hpf",
+            name: "HPF Preset",
+            preampDB: -2,
+            bandsDB: [1, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+            highPassHz: 160,
+            isCustom: true
+        )
+        let encoded = try? JSONEncoder().encode(preset)
+        #expect(encoded != nil)
+        if let encoded,
+           let decoded = try? JSONDecoder().decode(EQPreset.self, from: encoded) {
+            preset = decoded
+            #expect(decoded.highPassHz == 160)
+        }
+
+        settings.apply(preset: preset)
+        #expect(settings.eqPresetID == "custom-hpf")
+        #expect(settings.eqEnabled)
+        #expect(settings.highPassHz == 160)
+
+        settings.eqEnabled = false
+        settings.apply(preset: BuiltInPresets.all[0])
+        #expect(settings.eqPresetID == "flat")
+        #expect(settings.eqEnabled)
+        #expect(settings.highPassHz == EQPreset.defaultHighPassHz)
+        #expect(settings.bandsDB.allSatisfy { $0 == 0 })
+
+        // Reset behaves like selecting Flat.
+        settings.highPassHz = 180
+        settings.eqEnabled = false
+        settings.resetEQ()
+        #expect(settings.eqPresetID == "flat")
+        #expect(settings.eqEnabled)
+        #expect(settings.highPassHz == EQPreset.defaultHighPassHz)
+    }
+
+    @Test("Legacy presets without highPassHz decode with HPF disabled")
+    func legacyPresetDecode() throws {
+        let json = """
+        {"id":"custom-old","name":"Old","preampDB":-1,"bandsDB":[0,0,0,0,0,0,0,0,0,0],"isCustom":true}
+        """
+        let preset = try JSONDecoder().decode(EQPreset.self, from: Data(json.utf8))
+        #expect(preset.highPassHz == EQPreset.defaultHighPassHz)
+        #expect(preset.isCustom)
     }
 
     @Test("AppAudioSettings round-trips through JSON")
