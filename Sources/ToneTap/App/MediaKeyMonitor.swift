@@ -232,7 +232,7 @@ final class MediaKeyMonitor: @unchecked Sendable {
             return Unmanaged.passUnretained(event)
         }
 
-        if parsed.phase != .up {
+        if VolumeKeyPolicy.shouldApply(parsed) {
             let action = parsed.action
             let shouldSchedule = lock.withLock { () -> Bool in
                 pendingActions.append(action)
@@ -246,8 +246,9 @@ final class MediaKeyMonitor: @unchecked Sendable {
                 }
             }
         }
-        // Consume both key-down and key-up so macOS does not also show its own
-        // no-op volume HUD or mutate a device whose volume is software-controlled.
+        // Consume both key-down, repeat, and key-up so macOS does not also show
+        // its own no-op volume HUD or mutate a device whose volume is
+        // software-controlled. Ignored mute repeats are still consumed.
         return nil
     }
 

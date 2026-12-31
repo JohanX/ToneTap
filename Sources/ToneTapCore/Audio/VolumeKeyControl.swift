@@ -82,6 +82,17 @@ public enum VolumeKeyPolicy {
         return VolumeKeyEvent(action: action, phase: phase)
     }
 
+    /// Hotkey key-up events are never applied. Mute-key repeats must also be
+    /// ignored so holding mute does not rapidly toggle state; the event is still
+    /// consumed by the monitor so macOS does not show its own HUD.
+    public static func shouldApply(_ event: VolumeKeyEvent) -> Bool {
+        guard event.phase != .up else { return false }
+        if event.action == .toggleMute && event.phase == .repeatKey {
+            return false
+        }
+        return true
+    }
+
     public static func apply(_ action: VolumeKeyAction, to state: VolumeKeyState) -> VolumeKeyState {
         let current = max(0, min(1, state.volume))
         switch action {

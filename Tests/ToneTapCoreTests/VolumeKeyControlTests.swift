@@ -26,6 +26,19 @@ struct VolumeKeyControlTests {
         #expect(VolumeKeyPolicy.event(keyCode: 0, flags: flags(0x55)) == nil)
     }
 
+    @Test("Mute-key repeats are ignored while volume repeats apply")
+    func repeatPolicy() {
+        #expect(VolumeKeyPolicy.shouldApply(VolumeKeyEvent(action: .volumeUp, phase: .down)))
+        #expect(VolumeKeyPolicy.shouldApply(VolumeKeyEvent(action: .volumeUp, phase: .repeatKey)))
+        #expect(VolumeKeyPolicy.shouldApply(VolumeKeyEvent(action: .volumeDown, phase: .repeatKey)))
+        #expect(!VolumeKeyPolicy.shouldApply(VolumeKeyEvent(action: .volumeUp, phase: .up)))
+        #expect(!VolumeKeyPolicy.shouldApply(VolumeKeyEvent(action: .volumeDown, phase: .up)))
+
+        #expect(VolumeKeyPolicy.shouldApply(VolumeKeyEvent(action: .toggleMute, phase: .down)))
+        #expect(!VolumeKeyPolicy.shouldApply(VolumeKeyEvent(action: .toggleMute, phase: .repeatKey)))
+        #expect(!VolumeKeyPolicy.shouldApply(VolumeKeyEvent(action: .toggleMute, phase: .up)))
+    }
+
     @Test("Volume keys step, clamp, unmute, and toggle mute symmetrically")
     func stateTransitions() {
         let unmuted = VolumeKeyState(volume: 0.5, muted: false)
