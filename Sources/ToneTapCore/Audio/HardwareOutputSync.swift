@@ -27,10 +27,12 @@ public enum HardwareOutputPropertyKind: Hashable, Sendable {
 }
 
 /// The CoreAudio property listener identity for one output-device property.
-/// `deviceUID` is intentionally not part of the address; it is tracked by the
-/// observation target so object-ID reuse still produces a fresh registration.
+/// `deviceUID` is part of the identity so CoreAudio reusing an object ID for a
+/// different device forces teardown and re-registration instead of being
+/// mistaken for the already-observed property.
 public struct HardwareOutputListenerKey: Hashable, Sendable {
     public let deviceObjectID: AudioObjectID
+    public let deviceUID: String
     public let kind: HardwareOutputPropertyKind
     public let selector: AudioObjectPropertySelector
     public let scope: AudioObjectPropertyScope
@@ -38,12 +40,14 @@ public struct HardwareOutputListenerKey: Hashable, Sendable {
 
     public init(
         deviceObjectID: AudioObjectID,
+        deviceUID: String,
         kind: HardwareOutputPropertyKind,
         selector: AudioObjectPropertySelector,
         scope: AudioObjectPropertyScope,
         element: UInt32
     ) {
         self.deviceObjectID = deviceObjectID
+        self.deviceUID = deviceUID
         self.kind = kind
         self.selector = selector
         self.scope = scope
@@ -74,6 +78,7 @@ public struct HardwareOutputObservationTarget: Equatable, Sendable {
         var keys: Set<HardwareOutputListenerKey> = [
             HardwareOutputListenerKey(
                 deviceObjectID: deviceObjectID,
+                deviceUID: deviceUID,
                 kind: .volume,
                 selector: volumeMechanism.selector,
                 scope: kAudioDevicePropertyScopeOutput,
@@ -83,6 +88,7 @@ public struct HardwareOutputObservationTarget: Equatable, Sendable {
         if let muteElement {
             keys.insert(HardwareOutputListenerKey(
                 deviceObjectID: deviceObjectID,
+                deviceUID: deviceUID,
                 kind: .mute,
                 selector: kAudioDevicePropertyMute,
                 scope: kAudioDevicePropertyScopeOutput,
@@ -102,12 +108,14 @@ public struct HardwareOutputObservationDelta: Equatable, Sendable {
     }
 }
 
-/// Pure diff planner for output-device property listeners. The engine applies the
-/// returned added/removed keys to CoreAudio, while tests verify listener lifecycle
-/// across device, mechanism, mute-capability, and output-mode changes.
+/// Pure diff planner for output-device property listeners. `activeKeys` tracks
+/// only successfully installed listeners: the engine calls `markInstalled` after
+/// `AudioObjectAddPropertyListenerBlock` succeeds. Failed installations remain in
+/// the next delta's `added` set so the next reconciliation pass retries them.
 public struct HardwareOutputObservationPlanner: Equatable, Sendable {
     public private(set) var currentTarget: HardwareOutputObservationTarget?
     public private(set) var activeKeys: Set<HardwareOutputListenerKey> = []
+    public private(set) var desiredKeys: Set<HardwareOutputListenerKey> = []
 
     public init() {}
 
@@ -116,9 +124,22 @@ public struct HardwareOutputObservationPlanner: Equatable, Sendable {
         let desired = target?.listenerKeys ?? []
         let added = desired.subtracting(activeKeys)
         let removed = activeKeys.subtracting(desired)
-        activeKeys = desired
+        desiredKeys = desired
         currentTarget = target
         return HardwareOutputObservationDelta(added: added, removed: removed)
+    }
+
+    /// Commits a listener as active only after CoreAudio accepted registration.
+    public mutating func markInstalled(_ key: HardwareOutputListenerKey) {
+        guard desiredKeys.contains(key) else { return }
+        activeKeys.insert(key)
+    }
+
+    /// Commits a listener removal after CoreAudio accepted unregistration. If a
+    /// removal fails and this is not called, the key remains active and is
+    /// included in the next `removed` delta for retry.
+    public mutating func markRemoved(_ key: HardwareOutputListenerKey) {
+        activeKeys.remove(key)
     }
 }
 

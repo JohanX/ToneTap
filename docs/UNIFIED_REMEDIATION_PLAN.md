@@ -145,8 +145,8 @@ Priority counts: **P0 = 2**, **P1 = 13**, **P2 = 13**, **P3 = 6**.
   - `EphemeralSettingsPolicy` excludes `pid.*` keys from persistence and from loaded payloads; runtime refresh prunes entries whose process is no longer live (and clears meter state); test covers exit, PID reuse, save/load filtering.
 - [x] **F10 — Live process map for liveness + poll query removal** (P1, M) — **DONE**
   - `refreshRunningApps` stores fresh `objectID → pid` map and per-app expected process PIDs on `RunningAudioApp`; resolution uses live map + expected PID match (main or helper PIDs), rejecting reused object IDs; removed per-candidate HAL liveness queries and fallback uses live map; PID-reuse tests added.
-- [ ] **F12 + F19 — Hardware listener planner identity + install retry** (P1/P2, S — one pass)
-  - Include full target identity (device UID) in planner diff or listener identity so object-ID reuse forces teardown/re-registration; only commit key as active on successful `AudioObjectAddPropertyListenerBlock`, or track desired vs installed and retry; tests for same objectID/new UID and simulated install failure.
+- [x] **F12 + F19 — Hardware listener planner identity + install retry** (P1/P2, S — one pass) — **DONE**
+  - `HardwareOutputListenerKey` now includes `deviceUID`; planner distinguishes desired vs successfully installed keys with `markInstalled`/`markRemoved`; add/remove return success and failures stay pending for retry (also retried on poll cadence); callback validates key/device UID; same-object-ID/new-UID and simulated install/removal failure tests added.
 - [ ] **F18 — Device refresh empty/failure handling** (P2, S)
   - Treat `dataSize == 0` as empty list and reconcile; on query error log/surface and clear/reconcile stale state; test removal of last output device.
 - [ ] **F14 follow-up / scheduler:** if Phase 1 deferred any HUD item, close here; coordinate `F2`/`F14`/`F21` edits to avoid conflicts.
@@ -361,4 +361,5 @@ Update this log after each committed fix so work can resume after an interruptio
 | F3 persistence hardening | Done | `cf5e39e` | Versioned v2 envelopes + v1 migration preserved alongside originals; entry-by-entry decoding, validation/clamps/non-finite drops, custom Decodable defaults; corrupt/unsupported payload backup + diagnostics without payload; schema docs; 7 new persistence tests; 84 tests pass |
 | F8 input volume/mute sync | Done | `487374c` | Shared main→element-1 helpers, hardware input mute support with zero-volume fallback, muted-read volume preservation, input switch failure surfaced, input state persisted with legacy defaults; 4 new tests; 88 tests pass |
 | F9 ephemeral pid settings | Done | `6549793` | `pid.*` fallback keys excluded from persistence/load and pruned on process exit with meter cleanup; test covers save/load filtering and PID reuse; 89 tests pass |
-| F10 live process map | Done | (this commit) | Fresh objectID→PID map + per-app process PID metadata; resolution rejects mismatched/reused IDs without per-candidate HAL queries; PID-reuse and equality tests; 90 tests pass |
+| F10 live process map | Done | `18436e5` | Fresh objectID→PID map + per-app process PID metadata; resolution rejects mismatched/reused IDs without per-candidate HAL queries; PID-reuse and equality tests; 90 tests pass |
+| F12 + F19 listener identity/retry | Done | (this commit) | Device UID in listener identity; planner tracks desired vs installed, failed add/remove stays pending and retries (poll cadence included); UID reuse + install/removal failure tests; 91 tests pass |

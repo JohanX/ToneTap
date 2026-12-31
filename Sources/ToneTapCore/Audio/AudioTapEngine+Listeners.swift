@@ -142,18 +142,23 @@ extension AudioTapEngine {
 
         let delta = hardwareObservationPlanner.update(target: target)
         for key in delta.removed {
-            removeHardwareOutputListener(for: key)
+            if removeHardwareOutputListener(for: key) {
+                hardwareObservationPlanner.markRemoved(key)
+            }
         }
         for key in delta.added {
-            addHardwareOutputListener(for: key)
+            if addHardwareOutputListener(for: key) {
+                hardwareObservationPlanner.markInstalled(key)
+            }
         }
         if target == nil {
             hardwareEchoSuppressor.reset()
         }
     }
 
-    func addHardwareOutputListener(for key: HardwareOutputListenerKey) {
-        guard hardwareOutputListenerBlocks[key] == nil else { return }
+    @discardableResult
+    func addHardwareOutputListener(for key: HardwareOutputListenerKey) -> Bool {
+        guard hardwareOutputListenerBlocks[key] == nil else { return true }
         let block: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
             Task { @MainActor in
                 self?.handleHardwareOutputPropertyChanged(key)
@@ -172,19 +177,27 @@ extension AudioTapEngine {
         )
         if status == noErr {
             hardwareOutputListenerBlocks[key] = block
-        } else {
-            logger.error("Failed to install hardware output listener (OSStatus \(status))")
+            return true
         }
+        logger.error("Failed to install hardware output listener (OSStatus \(status)); will retry")
+        return false
     }
 
-    func removeHardwareOutputListener(for key: HardwareOutputListenerKey) {
-        guard let block = hardwareOutputListenerBlocks.removeValue(forKey: key) else { return }
+    @discardableResult
+    func removeHardwareOutputListener(for key: HardwareOutputListenerKey) -> Bool {
+        guard let block = hardwareOutputListenerBlocks[key] else { return true }
         var address = AudioObjectPropertyAddress(
             mSelector: key.selector,
             mScope: key.scope,
             mElement: key.element
         )
-        AudioObjectRemovePropertyListenerBlock(key.deviceObjectID, &address, DispatchQueue.main, block)
+        let status = AudioObjectRemovePropertyListenerBlock(key.deviceObjectID, &address, DispatchQueue.main, block)
+        if status == noErr {
+            hardwareOutputListenerBlocks.removeValue(forKey: key)
+            return true
+        }
+        logger.error("Failed to remove hardware output listener (OSStatus \(status)); will retry")
+        return false
     }
 
     // MARK: - Sample Rate Observation for Active Tap Targets
@@ -260,7 +273,8 @@ extension AudioTapEngine {
               let target = hardwareObservationPlanner.currentTarget,
               let device = defaultOutputDevice,
               device.objectID == target.deviceObjectID,
-              device.uid == target.deviceUID else {
+              device.uid == target.deviceUID,
+              key.deviceUID == device.uid else {
             return
         }
 
@@ -397,6 +411,9 @@ extension AudioTapEngine {
             }
         }
         retryRequiredGlobalSoftwareTap(force: false)
+        // Retry hardware listener installations that failed on an earlier pass
+        // (for example after a transient CoreAudio error) on the poll cadence.
+        updateHardwareOutputObservers()
     }
 
     func startMeteringLoop() {

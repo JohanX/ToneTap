@@ -163,9 +163,13 @@ struct HardwareOutputSyncTests {
         let first = planner.update(target: targetA)
         #expect(first.added == targetA.listenerKeys)
         #expect(first.removed.isEmpty)
+        // Active keys represent successfully installed listeners only.
+        #expect(planner.activeKeys.isEmpty)
+        for key in first.added { planner.markInstalled(key) }
         #expect(planner.activeKeys.count == 2)
         #expect(planner.activeKeys.contains(HardwareOutputListenerKey(
             deviceObjectID: 10,
+            deviceUID: "device-a",
             kind: .volume,
             selector: kAudioHardwareServiceDeviceProperty_VirtualMainVolume,
             scope: kAudioDevicePropertyScopeOutput,
@@ -173,6 +177,7 @@ struct HardwareOutputSyncTests {
         )))
         #expect(planner.activeKeys.contains(HardwareOutputListenerKey(
             deviceObjectID: 10,
+            deviceUID: "device-a",
             kind: .mute,
             selector: kAudioDevicePropertyMute,
             scope: kAudioDevicePropertyScopeOutput,
@@ -194,6 +199,7 @@ struct HardwareOutputSyncTests {
         let mechanismDelta = planner.update(target: scalarTarget)
         #expect(mechanismDelta.added == [HardwareOutputListenerKey(
             deviceObjectID: 10,
+            deviceUID: "device-a",
             kind: .volume,
             selector: kAudioDevicePropertyVolumeScalar,
             scope: kAudioDevicePropertyScopeOutput,
@@ -201,11 +207,14 @@ struct HardwareOutputSyncTests {
         )])
         #expect(mechanismDelta.removed == [HardwareOutputListenerKey(
             deviceObjectID: 10,
+            deviceUID: "device-a",
             kind: .volume,
             selector: kAudioHardwareServiceDeviceProperty_VirtualMainVolume,
             scope: kAudioDevicePropertyScopeOutput,
             element: main
         )])
+        for key in mechanismDelta.removed { planner.markRemoved(key) }
+        for key in mechanismDelta.added { planner.markInstalled(key) }
         #expect(planner.activeKeys.count == 2)
 
         // Losing hardware mute support removes only the mute listener.
@@ -219,11 +228,14 @@ struct HardwareOutputSyncTests {
         #expect(muteDelta.added.isEmpty)
         #expect(muteDelta.removed == [HardwareOutputListenerKey(
             deviceObjectID: 10,
+            deviceUID: "device-a",
             kind: .mute,
             selector: kAudioDevicePropertyMute,
             scope: kAudioDevicePropertyScopeOutput,
             element: main
         )])
+        for key in muteDelta.removed { planner.markRemoved(key) }
+        #expect(planner.activeKeys.count == 1)
 
         // New default output: remove all old addresses and add the new device's.
         let targetB = HardwareOutputObservationTarget(
@@ -235,6 +247,7 @@ struct HardwareOutputSyncTests {
         let deviceDelta = planner.update(target: targetB)
         #expect(deviceDelta.removed == [HardwareOutputListenerKey(
             deviceObjectID: 10,
+            deviceUID: "device-a",
             kind: .volume,
             selector: kAudioDevicePropertyVolumeScalar,
             scope: kAudioDevicePropertyScopeOutput,
@@ -242,16 +255,21 @@ struct HardwareOutputSyncTests {
         )])
         #expect(deviceDelta.added == [HardwareOutputListenerKey(
             deviceObjectID: 20,
+            deviceUID: "device-b",
             kind: .volume,
             selector: kAudioDevicePropertyVolumeScalar,
             scope: kAudioDevicePropertyScopeOutput,
             element: 1
         )])
+        for key in deviceDelta.removed { planner.markRemoved(key) }
+        for key in deviceDelta.added { planner.markInstalled(key) }
+        #expect(planner.activeKeys == targetB.listenerKeys)
 
         // Switching to software volume removes every hardware observer.
         let noneDelta = planner.update(target: nil)
         #expect(noneDelta.added.isEmpty)
         #expect(noneDelta.removed == targetB.listenerKeys)
+        for key in noneDelta.removed { planner.markRemoved(key) }
         #expect(planner.activeKeys.isEmpty)
         #expect(planner.currentTarget == nil)
         let emptyDelta = planner.update(target: nil)
@@ -261,5 +279,67 @@ struct HardwareOutputSyncTests {
         let returnDelta = planner.update(target: targetA)
         #expect(returnDelta.added == targetA.listenerKeys)
         #expect(returnDelta.removed.isEmpty)
+        for key in returnDelta.added { planner.markInstalled(key) }
+        #expect(planner.activeKeys == targetA.listenerKeys)
+    }
+
+    @Test("Listener identity includes device UID and failed installs retry")
+    func observationPlannerUIDReuseAndRetry() {
+        var planner = HardwareOutputObservationPlanner()
+        let main = UInt32(kAudioObjectPropertyElementMain)
+        let targetA = HardwareOutputObservationTarget(
+            deviceObjectID: 10,
+            deviceUID: "device-a",
+            volumeMechanism: .scalar(element: 1),
+            muteElement: main
+        )
+
+        // Simulate a partial install: volume succeeds, mute fails.
+        let first = planner.update(target: targetA)
+        let keys = Array(first.added)
+        #expect(keys.count == 2)
+        let installed = keys[0]
+        let failed = keys[1]
+        planner.markInstalled(installed)
+        #expect(planner.activeKeys == [installed])
+
+        // Next reconciliation retries only the key that failed to install.
+        let retry = planner.update(target: targetA)
+        #expect(retry.added == [failed])
+        #expect(retry.removed.isEmpty)
+        planner.markInstalled(failed)
+        #expect(planner.activeKeys == targetA.listenerKeys)
+        #expect(planner.update(target: targetA).isEmpty)
+
+        // Same CoreAudio object ID reused for a different device UID: all keys
+        // must be torn down and re-registered even though addresses match.
+        let reused = HardwareOutputObservationTarget(
+            deviceObjectID: 10,
+            deviceUID: "device-reused",
+            volumeMechanism: .scalar(element: 1),
+            muteElement: main
+        )
+        let reuseDelta = planner.update(target: reused)
+        #expect(reuseDelta.removed == targetA.listenerKeys)
+        #expect(reuseDelta.added == reused.listenerKeys)
+        #expect(reuseDelta.added.allSatisfy { $0.deviceUID == "device-reused" })
+        #expect(reuseDelta.removed.allSatisfy { $0.deviceUID == "device-a" })
+
+        // Simulate successful teardown/registration of the new identity.
+        for key in reuseDelta.removed { planner.markRemoved(key) }
+        for key in reuseDelta.added { planner.markInstalled(key) }
+        #expect(planner.activeKeys == reused.listenerKeys)
+
+        // Failed removals stay in activeKeys and are retried next pass.
+        let removeDelta = planner.update(target: nil)
+        #expect(removeDelta.removed == reused.listenerKeys)
+        let retained = Array(removeDelta.removed)[0]
+        let retriedRemoval = Array(removeDelta.removed)[1]
+        planner.markRemoved(retained)
+        #expect(planner.activeKeys == [retriedRemoval])
+        let secondRemoval = planner.update(target: nil)
+        #expect(secondRemoval.removed == [retriedRemoval])
+        planner.markRemoved(retriedRemoval)
+        #expect(planner.activeKeys.isEmpty)
     }
 }
