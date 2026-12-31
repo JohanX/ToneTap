@@ -161,7 +161,7 @@ final class ToneTapAppDelegate: NSObject, NSApplicationDelegate {
             .sink { [weak self] _ in
                 guard let self, self.isOpen else { return }
                 DispatchQueue.main.async { [weak self] in
-                    self?.updateMainPanelFrame()
+                    self?.handleRunningAppsChanged()
                 }
             }
             .store(in: &cancellables)
@@ -279,7 +279,11 @@ final class ToneTapAppDelegate: NSObject, NSApplicationDelegate {
         }
         if sideHost == nil, let sidePanel {
             let hosting = ToneTapHostingView(
-                rootView: ToneTapSideWindowView(engine: engine, state: popoverState)
+                rootView: ToneTapSideWindowView(engine: engine, state: popoverState) { [weak self] in
+                    DispatchQueue.main.async { [weak self] in
+                        self?.syncSidePanelVisibilityAndFrame()
+                    }
+                }
             )
             hosting.wantsLayer = true
             hosting.layer?.backgroundColor = NSColor.clear.cgColor
@@ -347,6 +351,17 @@ final class ToneTapAppDelegate: NSObject, NSApplicationDelegate {
         if mainPanel.frame != nextFrame {
             mainPanel.setFrame(nextFrame, display: true, animate: false)
         }
+    }
+
+    private func handleRunningAppsChanged() {
+        if case .app(let bundleID) = popoverState.drawer,
+           !engine.runningApps.contains(where: { $0.bundleID == bundleID }) {
+            // The selected app exited; close the stale drawer so the side panel
+            // never lingers blank and uncloseable.
+            popoverState.drawer = .none
+        }
+        updateMainPanelFrame()
+        syncSidePanelVisibilityAndFrame()
     }
 
     private func syncSidePanelVisibilityAndFrame() {

@@ -4,12 +4,30 @@ import ToneTapCore
 
 // MARK: - Independent Side Panel Window View
 
+private struct SideContentHeightKey: PreferenceKey {
+    static let defaultValue: CGFloat = 0
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
+        value = max(value, nextValue())
+    }
+}
+
 struct ToneTapSideWindowView: View {
     @ObservedObject var engine: AudioTapEngine
     @ObservedObject var state: PopoverState
+    let onContentHeightChange: () -> Void
 
     @State private var newPresetName: String = ""
     @State private var presetError: String?
+
+    init(
+        engine: AudioTapEngine,
+        state: PopoverState,
+        onContentHeightChange: @escaping () -> Void = {}
+    ) {
+        self.engine = engine
+        self.state = state
+        self.onContentHeightChange = onContentHeightChange
+    }
 
     private var isDark: Bool { state.resolvedIsDark }
 
@@ -21,6 +39,21 @@ struct ToneTapSideWindowView: View {
             case .app(let bundleID):
                 if let app = engine.runningApps.first(where: { $0.bundleID == bundleID }) {
                     perAppPanel(app)
+                } else {
+                    HStack(spacing: 8) {
+                        Text("This app is no longer running.")
+                            .font(.system(size: 12))
+                            .foregroundStyle(p.textSecondary)
+                        Spacer()
+                        Button(action: { state.drawer = .none }) {
+                            Image(systemName: "xmark")
+                                .font(.system(size: 11, weight: .semibold))
+                                .foregroundStyle(p.textSecondary)
+                                .frame(width: 24, height: 24)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    .padding(14)
                 }
             case .interfaces:
                 interfacesPanel
@@ -48,6 +81,17 @@ struct ToneTapSideWindowView: View {
         .preferredColorScheme(isDark ? .dark : .light)
         .onChange(of: state.drawer) { _, _ in
             presetError = nil
+        }
+        .onChange(of: presetError) { _, _ in
+            onContentHeightChange()
+        }
+        .background(
+            GeometryReader { proxy in
+                Color.clear.preference(key: SideContentHeightKey.self, value: proxy.size.height)
+            }
+        )
+        .onPreferenceChange(SideContentHeightKey.self) { _ in
+            onContentHeightChange()
         }
     }
 
