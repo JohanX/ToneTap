@@ -22,6 +22,16 @@ import Synchronization
 public final class EQProcessor: @unchecked Sendable {
     public static let frequencies: [Double] = [32, 64, 125, 250, 500, 1000, 2000, 4000, 8000, 16000]
 
+    public enum ConfigurationResult: Equatable, Sendable {
+        case applied
+        case setupCreationFailed
+    }
+
+    typealias BiquadSetupFactory = ([Double]) -> vDSP_biquad_Setup?
+
+    private let logger = Logger(subsystem: "com.tonetap.macos", category: "EQProcessor")
+    private let setupFactory: BiquadSetupFactory
+
     /// Soft-limiter transfer parameters. Below `limiterThreshold` the signal is
     /// untouched (linear, unity). Above it, a C1-continuous tanh knee compresses
     /// toward `limiterCeiling`, so the curve is continuous, strictly monotonic,
@@ -65,6 +75,7 @@ public final class EQProcessor: @unchecked Sendable {
     private var configuredBandsDB: [Float] = Array(repeating: 0, count: 10)
     private var configuredHighPassHz: Float = 20.0
     private var setupAllocationCount: Int = 0
+    private var setupDestructionCount: Int = 0
 
     /// Test/diagnostic hook: number of vDSP biquad setups created by `configure()`
     /// calls. Used to verify unrelated control changes do not rebuild DSP setups.
@@ -72,6 +83,14 @@ public final class EQProcessor: @unchecked Sendable {
         os_unfair_lock_lock(configLock)
         defer { os_unfair_lock_unlock(configLock) }
         return setupAllocationCount
+    }
+
+    /// Test/diagnostic hook: number of vDSP biquad setups destroyed, including
+    /// partial setups cleaned up after a failed configuration.
+    var debugSetupDestructionCount: Int {
+        os_unfair_lock_lock(configLock)
+        defer { os_unfair_lock_unlock(configLock) }
+        return setupDestructionCount
     }
 
     private var setupsL: [vDSP_biquad_Setup?] = Array(repeating: nil, count: 10)
@@ -84,13 +103,25 @@ public final class EQProcessor: @unchecked Sendable {
     private var hpfDelayL: [Float] = [Float](repeating: 0, count: 4)
     private var hpfDelayR: [Float] = [Float](repeating: 0, count: 4)
 
-    public init(sampleRate: Double) {
+    public convenience init(sampleRate: Double) {
+        self.init(sampleRate: sampleRate, setupFactory: Self.makeBiquadSetup)
+    }
+
+    init(sampleRate: Double, setupFactory: @escaping BiquadSetupFactory) {
         self.sampleRate = max(8_000, sampleRate)
+        self.setupFactory = setupFactory
         self.lock = UnsafeMutablePointer<os_unfair_lock_s>.allocate(capacity: 1)
         self.lock.initialize(to: os_unfair_lock_s())
         self.configLock = UnsafeMutablePointer<os_unfair_lock_s>.allocate(capacity: 1)
         self.configLock.initialize(to: os_unfair_lock_s())
         configure(bandsDB: Array(repeating: 0, count: 10), preampDB: 0, highPassHz: 20, enabled: true)
+    }
+
+    static func makeBiquadSetup(_ coefficients: [Double]) -> vDSP_biquad_Setup? {
+        coefficients.withUnsafeBufferPointer { buffer in
+            guard let baseAddress = buffer.baseAddress else { return nil }
+            return vDSP_biquad_CreateSetup(baseAddress, 1)
+        }
     }
 
     deinit {
@@ -158,13 +189,20 @@ public final class EQProcessor: @unchecked Sendable {
     /// `enabled` controls the user EQ filter chain (bands, high-pass, and preamp).
     /// `magicBoost` is an independent gain stage that remains active even when the
     /// user EQ is bypassed.
+    ///
+    /// Configuration is all-or-nothing: if any required setup allocation fails,
+    /// newly created setups are destroyed and the previously valid filter state,
+    /// gain/enable flags, and configured parameters remain untouched. The failure
+    /// is logged outside the render callback and returned so callers do not record
+    /// the desired DSP state as applied; the next reconciliation pass retries.
+    @discardableResult
     public func configure(
         bandsDB: [Float],
         preampDB: Float,
         highPassHz: Float = 20,
         enabled: Bool,
         magicBoost: Bool = false
-    ) {
+    ) -> ConfigurationResult {
         let clampedPreamp = max(-12.0, min(12.0, preampDB))
         let preampGain = Float(pow(10.0, Double(clampedPreamp) / 20.0))
         let boostGain = magicBoost ? Float(pow(10.0, Double(Self.magicBoostDB) / 20.0)) : 1.0
@@ -182,8 +220,26 @@ public final class EQProcessor: @unchecked Sendable {
         // Serialize control-thread reconfiguration without ever touching the
         // real-time callback's lock during setup construction.
         os_unfair_lock_lock(configLock)
+        defer { os_unfair_lock_unlock(configLock) }
 
         var pendingBandUpdates: [PendingBandUpdate] = []
+        var createdSetups: [vDSP_biquad_Setup] = []
+
+        func makeTrackedSetup(_ coefficients: [Double]) -> vDSP_biquad_Setup? {
+            guard let setup = setupFactory(coefficients) else { return nil }
+            setupAllocationCount += 1
+            createdSetups.append(setup)
+            return setup
+        }
+
+        func failConfiguration() -> ConfigurationResult {
+            for setup in createdSetups {
+                destroySetup(setup)
+            }
+            logger.error("EQ configuration failed: unable to allocate biquad setups; retaining previous valid filter state.")
+            return .setupCreationFailed
+        }
+
         for idx in 0..<Self.frequencies.count where clampedBands[idx] != configuredBandsDB[idx] {
             if clampedBands[idx] == 0 {
                 // A 0 dB peaking biquad is the identity transfer function; use nil so
@@ -197,10 +253,10 @@ public final class EQProcessor: @unchecked Sendable {
                 gainDB: Double(clampedBands[idx]),
                 q: Self.peakingQ
             )
-            let setupL = vDSP_biquad_CreateSetup(coeffs, 1)
-            let setupR = vDSP_biquad_CreateSetup(coeffs, 1)
-            if setupL != nil { setupAllocationCount += 1 }
-            if setupR != nil { setupAllocationCount += 1 }
+            guard let setupL = makeTrackedSetup(coeffs),
+                  let setupR = makeTrackedSetup(coeffs) else {
+                return failConfiguration()
+            }
             pendingBandUpdates.append(PendingBandUpdate(index: idx, newL: setupL, newR: setupR))
         }
 
@@ -210,10 +266,12 @@ public final class EQProcessor: @unchecked Sendable {
         var newHPFR: vDSP_biquad_Setup?
         if hpfChanged && useHPF {
             let hpfCoeffs = Self.highPassCoefficients(sampleRate: sampleRate, freq: Double(highPassHz), q: Self.highPassQ)
-            newHPFL = vDSP_biquad_CreateSetup(hpfCoeffs, 1)
-            newHPFR = vDSP_biquad_CreateSetup(hpfCoeffs, 1)
-            if newHPFL != nil { setupAllocationCount += 1 }
-            if newHPFR != nil { setupAllocationCount += 1 }
+            guard let setupL = makeTrackedSetup(hpfCoeffs),
+                  let setupR = makeTrackedSetup(hpfCoeffs) else {
+                return failConfiguration()
+            }
+            newHPFL = setupL
+            newHPFR = setupR
         }
 
         var oldSetups: [vDSP_biquad_Setup] = []
@@ -238,13 +296,20 @@ public final class EQProcessor: @unchecked Sendable {
 
         configuredBandsDB = clampedBands
         configuredHighPassHz = highPassHz
-        os_unfair_lock_unlock(configLock)
 
         // Safe: callback only dereferences setups while holding `lock`, which we held
         // during the swap. Any in-flight callback has finished before the swap.
         for setup in oldSetups {
-            vDSP_biquad_DestroySetup(setup)
+            destroySetup(setup)
         }
+        return .applied
+    }
+
+    /// Destroys a setup that is no longer reachable by the render callback.
+    /// Callers hold `configLock` (control-thread serialization).
+    private func destroySetup(_ setup: vDSP_biquad_Setup) {
+        vDSP_biquad_DestroySetup(setup)
+        setupDestructionCount += 1
     }
 
     /// Returns whether a tap's stream format matches the Float32 linear-PCM

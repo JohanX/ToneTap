@@ -1,3 +1,4 @@
+import Accelerate
 import CoreAudio
 import Foundation
 import Testing
@@ -80,6 +81,19 @@ private func processNonInterleaved(
     processor.process(input: inputList.unsafePointer, output: outputList.unsafeMutablePointer)
     return outputMem.map { ptr in
         Array(UnsafeBufferPointer(start: ptr, count: frameCount))
+    }
+}
+
+/// Injectable biquad setup factory controller for deterministic allocation
+/// failure tests. Not shared across threads; configure() is synchronous.
+private final class SetupFactoryController {
+    var creationCount = 0
+    var failOnCreation: Int?
+
+    func makeSetup(_ coefficients: [Double]) -> vDSP_biquad_Setup? {
+        creationCount += 1
+        if creationCount == failOnCreation { return nil }
+        return EQProcessor.makeBiquadSetup(coefficients)
     }
 }
 
@@ -429,7 +443,8 @@ struct EQProcessorTests {
         processor: EQProcessor,
         frequency: Double,
         amplitude: Float = 0.05,
-        sampleRate: Double = 48_000
+        sampleRate: Double = 48_000,
+        channel: Int = 0
     ) -> Double {
         let frames = 9_600
         var input = [Float](repeating: 0, count: frames * 2)
@@ -446,7 +461,7 @@ struct EQProcessorTests {
         let measureStart = frames - 2_400
         var sumSquares = 0.0
         for frame in measureStart..<frames {
-            let value = Double(output[frame * 2])
+            let value = Double(output[frame * 2 + channel])
             sumSquares += value * value
         }
         let outputRMS = (sumSquares / 2_400.0).squareRoot()
@@ -533,6 +548,93 @@ struct EQProcessorTests {
         #expect(processor.debugSetupAllocationCount == afterHPF)
         processor.configure(bandsDB: Array(repeating: 0, count: 10), preampDB: 0, highPassHz: 20, enabled: true, magicBoost: false)
         #expect(processor.debugSetupAllocationCount == afterHPF)
+    }
+
+    @Test("Filter setup failure retains last valid state, cleans partial setups, and recovers")
+    func setupFailureRetainsValidStateAndRecovers() {
+        let factory = SetupFactoryController()
+        let processor = EQProcessor(sampleRate: 48_000, setupFactory: factory.makeSetup)
+
+        var initialBands = [Float](repeating: 0, count: 10)
+        initialBands[5] = 6.0 // 1 kHz
+        #expect(processor.configure(
+            bandsDB: initialBands,
+            preampDB: 0,
+            highPassHz: 20,
+            enabled: true,
+            magicBoost: false
+        ) == .applied)
+        #expect(factory.creationCount == 2)
+        #expect(processor.debugSetupAllocationCount == 2)
+        #expect(processor.debugSetupDestructionCount == 0)
+        let initialLeft = steadySineGain(processor: processor, frequency: 1_000, channel: 0)
+        let initialRight = steadySineGain(processor: processor, frequency: 1_000, channel: 1)
+        #expect(abs(initialLeft - initialRight) < 0.001)
+
+        // Fail the right-channel setup for a changed 1 kHz band. The left setup
+        // was created and must be destroyed; the old filter/gain state stays live.
+        var changedBands = [Float](repeating: 0, count: 10)
+        changedBands[5] = -6.0
+        factory.failOnCreation = factory.creationCount + 2
+        #expect(processor.configure(
+            bandsDB: changedBands,
+            preampDB: -6,
+            highPassHz: 20,
+            enabled: true,
+            magicBoost: true
+        ) == .setupCreationFailed)
+        #expect(factory.creationCount == 4)
+        #expect(processor.debugSetupAllocationCount == 3) // partial new left setup
+        #expect(processor.debugSetupDestructionCount == 1) // partial setup destroyed once
+        let retainedLeft = steadySineGain(processor: processor, frequency: 1_000, channel: 0)
+        let retainedRight = steadySineGain(processor: processor, frequency: 1_000, channel: 1)
+        #expect(abs(retainedLeft - initialLeft) < 0.001)
+        #expect(abs(retainedRight - initialRight) < 0.001)
+        #expect(abs(retainedLeft - retainedRight) < 0.001)
+
+        // Fail the right-channel high-pass setup; the left setup is cleaned up and
+        // the previously valid 1 kHz-band filter remains active.
+        factory.failOnCreation = factory.creationCount + 2
+        #expect(processor.configure(
+            bandsDB: initialBands,
+            preampDB: 0,
+            highPassHz: 120,
+            enabled: true,
+            magicBoost: false
+        ) == .setupCreationFailed)
+        #expect(factory.creationCount == 6)
+        #expect(processor.debugSetupAllocationCount == 4)
+        #expect(processor.debugSetupDestructionCount == 2)
+        let afterHPFFailure = steadySineGain(processor: processor, frequency: 1_000)
+        #expect(abs(afterHPFFailure - initialLeft) < 0.001)
+
+        // Recovery: a later valid configuration applies and releases old setups once.
+        factory.failOnCreation = nil
+        var recoveredBands = [Float](repeating: 0, count: 10)
+        recoveredBands[0] = 3.0
+        recoveredBands[5] = -6.0
+        #expect(processor.configure(
+            bandsDB: recoveredBands,
+            preampDB: -3,
+            highPassHz: 120,
+            enabled: true,
+            magicBoost: true
+        ) == .applied)
+        #expect(processor.debugSetupAllocationCount == 10) // old band5 L/R + band0 L/R + new band5 L/R + HPF L/R
+        #expect(processor.debugSetupDestructionCount == 4) // 2 partial cleanups + 2 old band5 setups
+        let recoveredGain = steadySineGain(processor: processor, frequency: 1_000)
+        #expect(abs(recoveredGain - initialLeft) > 0.01)
+
+        // Reapplying the same configuration is a no-op with no allocation/destruction.
+        #expect(processor.configure(
+            bandsDB: recoveredBands,
+            preampDB: -3,
+            highPassHz: 120,
+            enabled: true,
+            magicBoost: true
+        ) == .applied)
+        #expect(processor.debugSetupAllocationCount == 10)
+        #expect(processor.debugSetupDestructionCount == 4)
     }
 
     @Test("Bypassed EQ still applies gain and balance")

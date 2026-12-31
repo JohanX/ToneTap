@@ -51,15 +51,17 @@ extension AudioTapEngine {
             var didChange = false
             let desiredDSP = TapDSPConfiguration(settings: s)
             if existing.appliedDSP != desiredDSP {
-                existing.processor.configure(
+                let result = existing.processor.configure(
                     bandsDB: s.bandsDB,
                     preampDB: s.preampDB,
                     highPassHz: s.highPassHz,
                     enabled: s.eqEnabled,
                     magicBoost: s.magicBoost
                 )
-                existing.appliedDSP = desiredDSP
-                didChange = true
+                if result == .applied {
+                    existing.appliedDSP = desiredDSP
+                    didChange = true
+                }
             }
             let desiredGain = tapProcessorGain(
                 targetDeviceUID: existing.targetDeviceUID,
@@ -142,13 +144,19 @@ extension AudioTapEngine {
         }
 
         let processor = EQProcessor(sampleRate: targetDevice.sampleRate > 0 ? targetDevice.sampleRate : 48_000)
-        processor.configure(
+        let initialConfiguration = processor.configure(
             bandsDB: settings.bandsDB,
             preampDB: settings.preampDB,
             highPassHz: settings.highPassHz,
             enabled: settings.eqEnabled,
             magicBoost: settings.magicBoost
         )
+        guard initialConfiguration == .applied else {
+            AudioHardwareDestroyProcessTap(tapID)
+            let message = "EQ setup failed for \(app.displayName); tap was not started."
+            lastError = message
+            throw AudioTapFailure(message)
+        }
         applyAppTapGainAndBalance(
             to: processor,
             targetDeviceUID: targetDevice.uid,

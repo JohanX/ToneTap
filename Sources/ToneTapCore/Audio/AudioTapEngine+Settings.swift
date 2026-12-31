@@ -53,14 +53,19 @@ extension AudioTapEngine {
             if delta.dspChanged {
                 let desiredDSP = TapDSPConfiguration(settings: current)
                 if updated.appliedDSP != desiredDSP {
-                    updated.processor.configure(
+                    let result = updated.processor.configure(
                         bandsDB: current.bandsDB,
                         preampDB: current.preampDB,
                         highPassHz: current.highPassHz,
                         enabled: current.eqEnabled,
                         magicBoost: current.magicBoost
                     )
-                    updated.appliedDSP = desiredDSP
+                    // Only record the desired DSP state when the processor accepted
+                    // it; a failed setup allocation leaves appliedDSP stale so the
+                    // next reconciliation pass retries.
+                    if result == .applied {
+                        updated.appliedDSP = desiredDSP
+                    }
                 }
             }
             if delta.gainChanged || delta.balanceChanged {

@@ -133,8 +133,8 @@ Priority counts: **P0 = 2**, **P1 = 13**, **P2 = 13**, **P3 = 6**.
 
 - [x] **U1 — Buffer layout/format validation & explicit channel mapping** (P1, M/L — new, external §2) — **DONE**
   - See detailed spec in §5.1. Format inventory in `docs/AUDIO_FORMAT_INVENTORY.md`; tap format validated before IOProc; explicit interleaved/planar/mono mapping with deterministic silence fallback; full layout test matrix added.
-- [ ] **U2 — Filter setup failure handling** (P2, M — new, external §6)
-  - See §5.2. Ensure `configure()` cannot mark failed setups as applied; retain last valid filter; return/report status; add test seam for setup allocation failure.
+- [x] **U2 — Filter setup failure handling** (P2, M — new, external §6) — **DONE**
+  - See §5.2. `configure()` is all-or-nothing, returns `ConfigurationResult`, keeps last valid filter/state, destroys partial setups once, logs failure outside callback; engine only records `appliedDSP` on `.applied`; injectable factory test seam + failure/recovery test added.
 - [ ] **F5 — Sample-rate change reconciliation** (P1, M)
   - Store applied sample rate in `ActiveTapHandle`; include in reconciliation action (`.restart` or coefficient rebuild); observe `kAudioDevicePropertyNominalSampleRate` for active targets; test unchanged UID/process set with changed rate.
 - [ ] **F3 — Persistence hardening & recovery** (P1, M — expanded per external §5)
@@ -355,4 +355,5 @@ Update this log after each committed fix so work can resume after an interruptio
 | F6 preset/Flat HPF | Done | `ca3ba4c` | `EQPreset.highPassHz` with default 20 for legacy decode; `applyPreset`/`saveCustomPreset`/`resetEQ` include HPF; tests added; 69 tests pass |
 | F7 stale side drawer | Done | `9627762` | Reset drawer to `.none` when selected app leaves `runningApps`; fallback close UI; resync side panel frame on content height changes; 69 tests pass |
 | F11 retry global tap | Done | `50278ed` | Refresh button retries immediately; polling stays active and retries missing required tap with exponential backoff; policy test updated; 69 tests pass |
-| U1 buffer formats/layouts | Done | (this commit) | Tap ASBD validation before IOProc + runtime layout validation; explicit mono/stereo interleaved/planar mapping; deterministic zero fallback; format inventory doc; layout matrix tests; 74 tests pass |
+| U1 buffer formats/layouts | Done | `f60b742` | Tap ASBD validation before IOProc + runtime layout validation; explicit mono/stereo interleaved/planar mapping; deterministic zero fallback; format inventory doc; layout matrix tests; 74 tests pass |
+| U2 filter setup failure | Done | (this commit) | Atomic `configure()` with `ConfigurationResult`; failed allocations leave prior DSP state untouched, partial setups destroyed once, failure logged/returned; engine does not mark `appliedDSP` on failure; factory seam + recovery test; 75 tests pass |
