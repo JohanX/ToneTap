@@ -573,6 +573,11 @@ extension AudioTapEngine {
             lastError = message
             throw AudioTapFailure(message)
         }
+        if let formatError = EQProcessor.tapFormatValidationError(for: tapID) {
+            AudioHardwareDestroyProcessTap(tapID)
+            lastError = formatError
+            throw AudioTapFailure(formatError)
+        }
 
         let processor = EQProcessor(sampleRate: targetDevice.sampleRate > 0 ? targetDevice.sampleRate : 48_000)
         processor.setGain(masterMuted ? 0.0 : masterVolume)

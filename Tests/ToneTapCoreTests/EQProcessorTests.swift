@@ -83,6 +83,65 @@ private func processNonInterleaved(
     }
 }
 
+/// Allocates an AudioBufferList from per-buffer channel counts and sample data,
+/// invokes `processor.process`, and returns each output buffer's samples.
+private func processBuffers(
+    processor: EQProcessor,
+    inputs: [(channels: Int, samples: [Float])],
+    outputs: [(channels: Int, samples: [Float])],
+    inputBufferOffset: Int = 0
+) -> [[Float]] {
+    let inputList = AudioBufferList.allocate(maximumBuffers: max(inputs.count, 1))
+    let outputList = AudioBufferList.allocate(maximumBuffers: max(outputs.count, 1))
+    inputList.unsafeMutablePointer.pointee.mNumberBuffers = UInt32(inputs.count)
+    outputList.unsafeMutablePointer.pointee.mNumberBuffers = UInt32(outputs.count)
+
+    let inPointers = inputs.map { input -> UnsafeMutablePointer<Float> in
+        let ptr = UnsafeMutablePointer<Float>.allocate(capacity: max(input.samples.count, 1))
+        if !input.samples.isEmpty {
+            ptr.initialize(from: input.samples, count: input.samples.count)
+        }
+        return ptr
+    }
+    let outPointers = outputs.map { output -> UnsafeMutablePointer<Float> in
+        let ptr = UnsafeMutablePointer<Float>.allocate(capacity: max(output.samples.count, 1))
+        if !output.samples.isEmpty {
+            ptr.initialize(from: output.samples, count: output.samples.count)
+        }
+        return ptr
+    }
+    defer {
+        inPointers.forEach { $0.deallocate() }
+        outPointers.forEach { $0.deallocate() }
+        free(inputList.unsafeMutablePointer)
+        free(outputList.unsafeMutablePointer)
+    }
+
+    for index in inputs.indices {
+        inputList[index] = AudioBuffer(
+            mNumberChannels: UInt32(inputs[index].channels),
+            mDataByteSize: UInt32(inputs[index].samples.count * MemoryLayout<Float>.size),
+            mData: UnsafeMutableRawPointer(inPointers[index])
+        )
+    }
+    for index in outputs.indices {
+        outputList[index] = AudioBuffer(
+            mNumberChannels: UInt32(outputs[index].channels),
+            mDataByteSize: UInt32(outputs[index].samples.count * MemoryLayout<Float>.size),
+            mData: UnsafeMutableRawPointer(outPointers[index])
+        )
+    }
+
+    processor.process(
+        input: inputList.unsafePointer,
+        output: outputList.unsafeMutablePointer,
+        inputBufferOffset: inputBufferOffset
+    )
+    return outPointers.enumerated().map { index, ptr in
+        Array(UnsafeBufferPointer(start: ptr, count: outputs[index].samples.count))
+    }
+}
+
 @Suite("EQProcessor")
 struct EQProcessorTests {
     @Test("Flat unity processing preserves audio and reports peak level")
@@ -151,6 +210,26 @@ struct EQProcessorTests {
         for i in tapInput.indices {
             #expect(abs(out[i] - tapInput[i] * 0.5) < 0.0001)
         }
+
+        // Planar tap input after a leading subdevice buffer: offset skips the
+        // first buffer, then the two mono tap buffers map to L/R without a swap.
+        let planarOffset = processBuffers(
+            processor: processor,
+            inputs: [
+                (channels: 1, samples: [0.8, 0.8]),
+                (channels: 1, samples: [0.2, 0.1]),
+                (channels: 1, samples: [-0.4, -0.2])
+            ],
+            outputs: [
+                (channels: 1, samples: [0.7, 0.7]),
+                (channels: 1, samples: [0.7, 0.7])
+            ],
+            inputBufferOffset: 1
+        )
+        #expect(abs(planarOffset[0][0] - 0.1) < 0.0001)
+        #expect(abs(planarOffset[0][1] - 0.05) < 0.0001)
+        #expect(abs(planarOffset[1][0] - (-0.2)) < 0.0001)
+        #expect(abs(planarOffset[1][1] - (-0.1)) < 0.0001)
     }
 
     @Test("Gain scales output and clamps to the 0...4 range")
@@ -469,5 +548,230 @@ struct EQProcessorTests {
                 #expect(abs(outData[i] - 0.25) < 0.0001)
             }
         }
+    }
+
+    @Test("Unsupported buffer layouts fail safely to silence")
+    func unsupportedLayoutsFallbackToSilence() {
+        let processor = EQProcessor(sampleRate: 48_000)
+        processor.setGain(0.5)
+
+        // Interleaved input → planar output is not converted.
+        let mixedOutput = processBuffers(
+            processor: processor,
+            inputs: [(channels: 2, samples: [0.4, -0.4, 0.2, -0.2])],
+            outputs: [
+                (channels: 1, samples: [0.7, 0.7]),
+                (channels: 1, samples: [0.7, 0.7])
+            ]
+        )
+        #expect(mixedOutput == [[0, 0], [0, 0]])
+
+        // Planar input → interleaved output is not converted.
+        let mixedReverse = processBuffers(
+            processor: processor,
+            inputs: [
+                (channels: 1, samples: [0.4, 0.2]),
+                (channels: 1, samples: [-0.4, -0.2])
+            ],
+            outputs: [(channels: 2, samples: [0.7, 0.7, 0.7, 0.7])]
+        )
+        #expect(mixedReverse == [[0, 0, 0, 0]])
+
+        // Stereo input cannot be mapped into one interleaved channel.
+        let stereoToMono = processBuffers(
+            processor: processor,
+            inputs: [(channels: 2, samples: [0.4, -0.4, 0.2, -0.2])],
+            outputs: [(channels: 1, samples: [0.7, 0.7])]
+        )
+        #expect(stereoToMono == [[0, 0]])
+
+        // Stereo planar input cannot be mapped into one planar buffer.
+        let stereoPlanarToMono = processBuffers(
+            processor: processor,
+            inputs: [
+                (channels: 1, samples: [0.4, 0.2]),
+                (channels: 1, samples: [-0.4, -0.2])
+            ],
+            outputs: [(channels: 1, samples: [0.7, 0.7])]
+        )
+        #expect(stereoPlanarToMono == [[0, 0]])
+
+        // More than two input channels is unsupported.
+        let quadInput = processBuffers(
+            processor: processor,
+            inputs: [(channels: 4, samples: [Float](repeating: 0.4, count: 8))],
+            outputs: [(channels: 4, samples: [Float](repeating: 0.7, count: 8))]
+        )
+        #expect(quadInput == [[Float](repeating: 0, count: 8)])
+    }
+
+    @Test("Multichannel output maps stereo to the first two channels and silences extras")
+    func multichannelOutputMapping() {
+        let processor = EQProcessor(sampleRate: 48_000)
+        processor.setGain(0.5)
+        let input: [Float] = [0.4, -0.4, 0.2, -0.2]
+        let prefilled = [Float](repeating: 0.7, count: 12)
+
+        let interleaved = processBuffers(
+            processor: processor,
+            inputs: [(channels: 2, samples: input)],
+            outputs: [(channels: 4, samples: prefilled)]
+        )
+        let out = interleaved[0]
+        #expect(abs(out[0] - 0.2) < 0.0001)
+        #expect(abs(out[1] - (-0.2)) < 0.0001)
+        #expect(out[2] == 0)
+        #expect(out[3] == 0)
+        #expect(abs(out[4] - 0.1) < 0.0001)
+        #expect(abs(out[5] - (-0.1)) < 0.0001)
+        #expect(out[6] == 0)
+        #expect(out[7] == 0)
+
+        let planar = processBuffers(
+            processor: processor,
+            inputs: [
+                (channels: 1, samples: [0.4, 0.2]),
+                (channels: 1, samples: [-0.4, -0.2])
+            ],
+            outputs: [
+                (channels: 1, samples: [0.7, 0.7]),
+                (channels: 1, samples: [0.7, 0.7]),
+                (channels: 1, samples: [0.7, 0.7]),
+                (channels: 1, samples: [0.7, 0.7])
+            ]
+        )
+        #expect(abs(planar[0][0] - 0.2) < 0.0001)
+        #expect(abs(planar[0][1] - 0.1) < 0.0001)
+        #expect(abs(planar[1][0] - (-0.2)) < 0.0001)
+        #expect(abs(planar[1][1] - (-0.1)) < 0.0001)
+        #expect(planar[2] == [0, 0])
+        #expect(planar[3] == [0, 0])
+    }
+
+    @Test("Mono input duplicates into stereo and applies balance")
+    func monoDuplicationAndBalance() {
+        let processor = EQProcessor(sampleRate: 48_000)
+        processor.setGain(1.0)
+
+        let interleaved = processBuffers(
+            processor: processor,
+            inputs: [(channels: 1, samples: [0.4, 0.2])],
+            outputs: [(channels: 2, samples: [0.7, 0.7, 0.7, 0.7])]
+        )
+        // Mono→stereo duplicates before EQ processing, so each frame holds the
+        // same sample in both channels.
+        #expect(abs(interleaved[0][0] - 0.4) < 0.0001)
+        #expect(abs(interleaved[0][1] - 0.4) < 0.0001)
+        #expect(abs(interleaved[0][2] - 0.2) < 0.0001)
+        #expect(abs(interleaved[0][3] - 0.2) < 0.0001)
+
+        // Balance attenuates one side only.
+        processor.setBalance(0.5)
+        let balanced = processBuffers(
+            processor: processor,
+            inputs: [(channels: 1, samples: [0.4])],
+            outputs: [(channels: 2, samples: [0.7, 0.7])]
+        )
+        #expect(abs(balanced[0][0] - 0.2) < 0.0001)
+        #expect(abs(balanced[0][1] - 0.4) < 0.0001)
+
+        processor.setBalance(0)
+        let planar = processBuffers(
+            processor: processor,
+            inputs: [(channels: 1, samples: [0.4, 0.2])],
+            outputs: [
+                (channels: 1, samples: [0.7, 0.7]),
+                (channels: 1, samples: [0.7, 0.7])
+            ]
+        )
+        #expect(abs(planar[0][0] - 0.4) < 0.0001)
+        #expect(abs(planar[1][0] - 0.4) < 0.0001)
+        #expect(abs(planar[0][1] - 0.2) < 0.0001)
+        #expect(abs(planar[1][1] - 0.2) < 0.0001)
+    }
+
+    @Test("Empty, zero-length, and shorter buffers produce defined silence")
+    func emptyAndMismatchedBuffers() {
+        let processor = EQProcessor(sampleRate: 48_000)
+        processor.setGain(0.5)
+
+        // Zero-frame input: output is cleared to silence.
+        let zeroFrames = processBuffers(
+            processor: processor,
+            inputs: [(channels: 2, samples: [])],
+            outputs: [(channels: 2, samples: [0.7, 0.7])]
+        )
+        #expect(zeroFrames == [[0, 0]])
+
+        // Empty input buffer list: output is cleared to silence.
+        let noInput = processBuffers(
+            processor: processor,
+            inputs: [],
+            outputs: [(channels: 2, samples: [0.7, 0.7])]
+        )
+        #expect(noInput == [[0, 0]])
+
+        // Shorter input than output: only available frames are written and the
+        // output tail remains initialized to zero.
+        let shorterInput = processBuffers(
+            processor: processor,
+            inputs: [(channels: 2, samples: [0.4, -0.4])],
+            outputs: [(channels: 2, samples: [0.7, 0.7, 0.7, 0.7])]
+        )
+        #expect(abs(shorterInput[0][0] - 0.2) < 0.0001)
+        #expect(abs(shorterInput[0][1] - (-0.2)) < 0.0001)
+        #expect(shorterInput[0][2] == 0)
+        #expect(shorterInput[0][3] == 0)
+
+        // Null input data must not crash and must leave output silent.
+        let outputData = UnsafeMutablePointer<Float>.allocate(capacity: 4)
+        outputData.initialize(repeating: 0.7, count: 4)
+        let inputList = AudioBufferList.allocate(maximumBuffers: 1)
+        let outputList = AudioBufferList.allocate(maximumBuffers: 1)
+        defer {
+            outputData.deallocate()
+            free(inputList.unsafeMutablePointer)
+            free(outputList.unsafeMutablePointer)
+        }
+        inputList[0] = AudioBuffer(mNumberChannels: 2, mDataByteSize: 16, mData: nil)
+        outputList[0] = AudioBuffer(
+            mNumberChannels: 2,
+            mDataByteSize: 16,
+            mData: UnsafeMutableRawPointer(outputData)
+        )
+        processor.process(input: inputList.unsafePointer, output: outputList.unsafeMutablePointer)
+        #expect(Array(UnsafeBufferPointer(start: outputData, count: 4)) == [0, 0, 0, 0])
+    }
+
+    @Test("Tap stream format validation accepts only float32 mono/stereo PCM")
+    func tapFormatValidation() {
+        func makeFormat(
+            formatID: AudioFormatID = kAudioFormatLinearPCM,
+            flags: AudioFormatFlags = kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked,
+            channels: UInt32 = 2,
+            bits: UInt32 = 32,
+            sampleRate: Double = 48_000
+        ) -> AudioStreamBasicDescription {
+            AudioStreamBasicDescription(
+                mSampleRate: sampleRate,
+                mFormatID: formatID,
+                mFormatFlags: flags,
+                mBytesPerPacket: (bits / 8) * channels,
+                mFramesPerPacket: 1,
+                mBytesPerFrame: (bits / 8) * channels,
+                mChannelsPerFrame: channels,
+                mBitsPerChannel: bits,
+                mReserved: 0
+            )
+        }
+
+        #expect(EQProcessor.isSupportedTapFormat(makeFormat()))
+        #expect(EQProcessor.isSupportedTapFormat(makeFormat(channels: 1)))
+        #expect(!EQProcessor.isSupportedTapFormat(makeFormat(flags: 0, bits: 16)))
+        #expect(!EQProcessor.isSupportedTapFormat(makeFormat(channels: 3)))
+        #expect(!EQProcessor.isSupportedTapFormat(makeFormat(channels: 0)))
+        #expect(!EQProcessor.isSupportedTapFormat(makeFormat(formatID: kAudioFormatMPEG4AAC)))
+        #expect(!EQProcessor.isSupportedTapFormat(makeFormat(sampleRate: 0)))
+        #expect(!EQProcessor.isSupportedTapFormat(makeFormat(sampleRate: .infinity)))
     }
 }
