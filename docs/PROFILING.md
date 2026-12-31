@@ -44,6 +44,15 @@ improvement for optimizations that are accepted. At 48 kHz a 512-frame block is
 
 ## After-item measurements
 
+### F23 — Poll allocations/lookups
+
+- Structural change: owner-cache signature is now a structured
+  `ProcessOwnerCacheSignature` equality value instead of interpolated strings;
+  CoreAudio-reported `proc.bundleID` is checked against `byBundle` before any
+  `NSRunningApplication` lookup; pinned/tapped flags are precomputed once
+  before sorting. Signature equality/ambiguity tested; refresh duration with
+  many audio processes remains a manual Instruments capture.
+
 ### F22 — Persistence write efficiency
 
 - Structural change: `PersistenceSnapshotTracker` compares each domain and

@@ -314,6 +314,40 @@ struct ReconciliationTests {
         #expect(reusedMain.isEmpty)
     }
 
+    @Test("Owner cache signature compares structured process and app identities")
+    func ownerCacheSignatureEquality() {
+        let base = ProcessOwnerCacheSignature(
+            apps: [ProcessOwnerAppKey(bundleID: "com.example.app", pid: 100)],
+            processes: [
+                ProcessOwnerProcessKey(objectID: 5, pid: 101, bundleID: "com.example.app.helper"),
+                ProcessOwnerProcessKey(objectID: 6, pid: 102, bundleID: nil)
+            ]
+        )
+        let same = ProcessOwnerCacheSignature(
+            apps: [ProcessOwnerAppKey(bundleID: "com.example.app", pid: 100)],
+            processes: [
+                ProcessOwnerProcessKey(objectID: 5, pid: 101, bundleID: "com.example.app.helper"),
+                ProcessOwnerProcessKey(objectID: 6, pid: 102, bundleID: nil)
+            ]
+        )
+        #expect(base == same)
+        #expect(base != ProcessOwnerCacheSignature(
+            apps: [ProcessOwnerAppKey(bundleID: "com.example.app", pid: 200)],
+            processes: base.processes
+        ))
+        #expect(base != ProcessOwnerCacheSignature(
+            apps: base.apps,
+            processes: [
+                ProcessOwnerProcessKey(objectID: 5, pid: 999, bundleID: "com.example.app.helper"),
+                ProcessOwnerProcessKey(objectID: 6, pid: 102, bundleID: nil)
+            ]
+        ))
+        // Missing bundle ID and a source bundle ID previously collided in string
+        // interpolation; structured fields keep them distinct.
+        #expect(ProcessOwnerProcessKey(objectID: 6, pid: 102, bundleID: nil)
+            != ProcessOwnerProcessKey(objectID: 6, pid: 102, bundleID: ""))
+    }
+
     @Test("Tap description contains all intended process IDs without duplicates")
     func tapDescriptionIncludesAllProcesses() {
         let description = AudioTapEngine.makeProcessTapDescription(

@@ -21,6 +21,40 @@ public struct ProcessAttributionGroup: Equatable, Sendable {
     public let isPlaying: Bool
 }
 
+public struct ProcessOwnerAppKey: Equatable, Sendable {
+    public let bundleID: String
+    public let pid: pid_t
+
+    public init(bundleID: String, pid: pid_t) {
+        self.bundleID = bundleID
+        self.pid = pid
+    }
+}
+
+public struct ProcessOwnerProcessKey: Equatable, Sendable {
+    public let objectID: AudioObjectID
+    public let pid: pid_t
+    public let bundleID: String?
+
+    public init(objectID: AudioObjectID, pid: pid_t, bundleID: String?) {
+        self.objectID = objectID
+        self.pid = pid
+        self.bundleID = bundleID
+    }
+}
+
+/// Structured equality signature for the process-owner cache; avoids building
+/// interpolated strings on every 2-second poll.
+public struct ProcessOwnerCacheSignature: Equatable, Sendable {
+    public let apps: [ProcessOwnerAppKey]
+    public let processes: [ProcessOwnerProcessKey]
+
+    public init(apps: [ProcessOwnerAppKey], processes: [ProcessOwnerProcessKey]) {
+        self.apps = apps
+        self.processes = processes
+    }
+}
+
 /// Pure process-object aggregation for multi-process applications. Deduplicates,
 /// drops stale/unknown objects, sorts deterministically, and falls back to a freshly
 /// translated process object when none of the discovered candidates remain valid.

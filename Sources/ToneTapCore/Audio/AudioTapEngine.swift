@@ -71,7 +71,7 @@ public final class AudioTapEngine: ObservableObject {
     var ownProcessObjectID: AudioObjectID?
     var appPresentationCache: [String: CachedAppPresentation] = [:]
     var processOwnerCache: [AudioObjectID: CachedProcessOwner] = [:]
-    var processOwnerCacheSignature: [String] = []
+    var processOwnerCacheSignature: ProcessOwnerCacheSignature?
     var audioProcessMetadataCache: [AudioObjectID: CachedAudioProcessMetadata] = [:]
     var isMeteringActive = false
     var isShuttingDown = false

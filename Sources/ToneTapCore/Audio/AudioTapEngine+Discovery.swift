@@ -200,26 +200,38 @@ extension AudioTapEngine {
         // Ownership can change when a regular app launches/terminates or the
         // CoreAudio process list changes. Between those events (e.g. repeated
         // playback-state polls), reuse the resolved owner metadata.
-        var ownerCacheSignature: [String] = regularAppByBundle.keys.sorted().map { bundleID in
-            let pid = regularAppByBundle[bundleID]?.processIdentifier ?? 0
-            return "app:\(bundleID):\(pid)"
-        }
-        ownerCacheSignature += audioProcesses
-            .sorted { $0.objectID < $1.objectID }
-            .map { "proc:\($0.objectID):\($0.pid):\($0.bundleID ?? "")" }
+        let ownerCacheSignature = ProcessOwnerCacheSignature(
+            apps: regularAppByBundle.keys.sorted().map { bundleID in
+                ProcessOwnerAppKey(
+                    bundleID: bundleID,
+                    pid: regularAppByBundle[bundleID]?.processIdentifier ?? 0
+                )
+            },
+            processes: audioProcesses
+                .sorted { $0.objectID < $1.objectID }
+                .map {
+                    ProcessOwnerProcessKey(
+                        objectID: $0.objectID,
+                        pid: $0.pid,
+                        bundleID: $0.bundleID
+                    )
+                }
+        )
         let canReuseOwnerCache = ownerCacheSignature == processOwnerCacheSignature
 
         for proc in audioProcesses where proc.objectID != AudioObjectID(kAudioObjectUnknown) {
+            // Check the bundle ID already reported by CoreAudio before doing an
+            // AppKit NSRunningApplication lookup for every process.
+            if let bid = proc.bundleID, !bid.isEmpty, byBundle[bid] != nil {
+                ownerByObjectID[proc.objectID] = bid
+                continue
+            }
+
             if let running = NSRunningApplication(processIdentifier: proc.pid),
                running.activationPolicy == .regular,
                let bid = running.bundleIdentifier,
                !bid.isEmpty,
                byBundle[bid] != nil {
-                ownerByObjectID[proc.objectID] = bid
-                continue
-            }
-
-            if let bid = proc.bundleID, !bid.isEmpty, byBundle[bid] != nil {
                 ownerByObjectID[proc.objectID] = bid
                 continue
             }
@@ -327,16 +339,17 @@ extension AudioTapEngine {
             }
         }
 
-        let sorted = byBundle.values.sorted {
-            let aPin = settings(for: $0.bundleID).pinned
-            let bPin = settings(for: $1.bundleID).pinned
-            if aPin != bPin { return aPin }
-            if $0.isPlayingAudio != $1.isPlayingAudio { return $0.isPlayingAudio }
-            let aTapped = activeTaps[$0.bundleID] != nil
-            let bTapped = activeTaps[$1.bundleID] != nil
-            if aTapped != bTapped { return aTapped }
-            return $0.displayName.localizedCaseInsensitiveCompare($1.displayName) == .orderedAscending
+        // Precompute pinned/tapped flags once instead of copying settings and
+        // probing activeTaps inside every sort comparison.
+        let sortable = byBundle.values.map { app in
+            (app: app, pinned: settings(for: app.bundleID).pinned, tapped: activeTaps[app.bundleID] != nil)
         }
+        let sorted = sortable.sorted { lhs, rhs in
+            if lhs.pinned != rhs.pinned { return lhs.pinned }
+            if lhs.app.isPlayingAudio != rhs.app.isPlayingAudio { return lhs.app.isPlayingAudio }
+            if lhs.tapped != rhs.tapped { return lhs.tapped }
+            return lhs.app.displayName.localizedCaseInsensitiveCompare(rhs.app.displayName) == .orderedAscending
+        }.map(\.app)
 
         if sorted != runningApps {
             runningApps = sorted
