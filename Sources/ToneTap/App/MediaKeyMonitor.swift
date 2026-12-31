@@ -61,20 +61,40 @@ final class MediaKeyMonitor: @unchecked Sendable {
     func invalidate() {
         retryTask?.cancel()
         retryTask = nil
-        lock.withLock { intercepting = false }
+        lock.withLock {
+            intercepting = false
+        }
+        teardownTapResources()
+    }
 
+    deinit {
+        retryTask?.cancel()
+        teardownTapResources()
+    }
+
+    /// Idempotent teardown: disable delivery first, remove the run-loop source,
+    /// then invalidate the mach port. Clearing locked state before the CoreGraphics
+    /// calls guarantees a second invalidate/deinit cannot double-release, and no
+    /// callback can run after this returns because the callback context is an
+    /// unretained reference to `self`. Called on the main thread from `deinit`
+    /// when the owner deallocates without explicitly invalidating.
+    private func teardownTapResources() {
         let (existingTap, existingSource): (CFMachPort?, CFRunLoopSource?) = lock.withLock {
             let pair = (tap, runLoopSource)
             tap = nil
             runLoopSource = nil
+            pendingActions.removeAll()
+            drainScheduled = false
             return pair
         }
         if let existingTap {
             CGEvent.tapEnable(tap: existingTap, enable: false)
-            CFMachPortInvalidate(existingTap)
         }
         if let existingSource {
             CFRunLoopRemoveSource(CFRunLoopGetMain(), existingSource, .commonModes)
+        }
+        if let existingTap {
+            CFMachPortInvalidate(existingTap)
         }
     }
 
