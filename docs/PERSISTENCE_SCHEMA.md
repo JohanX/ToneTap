@@ -40,7 +40,9 @@ diagnostics.
   high-pass, clamped to the same ranges. Missing optional `highPassHz` decodes
   to `20` (`EQPreset.defaultHighPassHz`).
 - `PersistedMasterState`: finite volume clamped to `0...1`, finite balance
-  clamped to `-1...1`; non-finite values fall back to standard defaults.
+  clamped to `-1...1`, finite input volume clamped to `0...1`; non-finite
+  values fall back to standard defaults. `inputVolume`/`inputMuted` are
+  optional for older payloads (defaults `0.8`/`false`).
 - `[String: Bool]` force-software overrides: non-empty device UID keys with a
   JSON boolean value; malformed entries are dropped.
 - Missing optional fields in `AppAudioSettings` and `PersistedMasterState`

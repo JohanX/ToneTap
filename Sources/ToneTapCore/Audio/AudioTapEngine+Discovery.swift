@@ -71,6 +71,8 @@ extension AudioTapEngine {
                     transport: transport,
                     sampleRate: sampleRate,
                     inputChannels: inChannels,
+                    inputVolumeElements: probeInputVolumeElements(devID),
+                    hardwareMuteElement: probeInputMuteElement(devID),
                     isDefault: devID == defaultInID
                 ))
             }

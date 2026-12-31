@@ -28,7 +28,9 @@ extension AudioTapEngine {
         store.saveMasterState(PersistedMasterState(
             volume: masterVolume,
             muted: masterMuted,
-            balance: masterBalance
+            balance: masterBalance,
+            inputVolume: inputVolume,
+            inputMuted: inputMuted
         ))
     }
 
@@ -47,6 +49,8 @@ extension AudioTapEngine {
             masterVolume = masterState.volume
             masterMuted = masterState.muted
             masterBalance = masterState.balance
+            inputVolume = masterState.inputVolume
+            inputMuted = masterState.inputMuted
         }
     }
 }

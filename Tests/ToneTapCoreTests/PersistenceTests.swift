@@ -48,7 +48,13 @@ struct PersistenceTests {
             highPassHz: 120,
             isCustom: true
         )
-        let master = PersistedMasterState(volume: 0.6, muted: true, balance: -0.25)
+        let master = PersistedMasterState(
+            volume: 0.6,
+            muted: true,
+            balance: -0.25,
+            inputVolume: 0.35,
+            inputMuted: true
+        )
 
         store.saveAppSettings(["com.example.app": settings])
         store.saveCustomPresets([preset])
@@ -353,7 +359,9 @@ struct PersistenceTests {
 
         #expect(PersistedMasterState(volume: .nan, muted: true, balance: .infinity).validated()
             == PersistedMasterState(volume: 0.75, muted: true, balance: 0))
-        #expect(PersistedMasterState(volume: 5, muted: false, balance: -9).validated()
-            == PersistedMasterState(volume: 1, muted: false, balance: -1))
+        #expect(PersistedMasterState(volume: 5, muted: false, balance: -9, inputVolume: .nan).validated()
+            == PersistedMasterState(volume: 1, muted: false, balance: -1, inputVolume: 0.8))
+        #expect(PersistedMasterState(volume: 0.5, muted: false, balance: 0, inputVolume: 3, inputMuted: true).validated()
+            == PersistedMasterState(volume: 0.5, muted: false, balance: 0, inputVolume: 1, inputMuted: true))
     }
 }

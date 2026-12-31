@@ -143,5 +143,9 @@ public struct InputAudioDevice: Identifiable, Equatable, Sendable {
     public let transport: String
     public let sampleRate: Double
     public let inputChannels: Int
+    /// Writable input volume scalar elements in fallback order (main, then 1).
+    public let inputVolumeElements: [UInt32]
+    /// Writable input element supporting `kAudioDevicePropertyMute`, if any.
+    public let hardwareMuteElement: UInt32?
     public let isDefault: Bool
 }

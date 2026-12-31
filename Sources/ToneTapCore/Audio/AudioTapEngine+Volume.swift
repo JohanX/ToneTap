@@ -61,6 +61,47 @@ extension AudioTapEngine {
         )
     }
 
+    func inputVolumeAddress(element: UInt32) -> AudioObjectPropertyAddress {
+        AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyVolumeScalar,
+            mScope: kAudioDevicePropertyScopeInput,
+            mElement: element
+        )
+    }
+
+    func inputMuteAddress(element: UInt32) -> AudioObjectPropertyAddress {
+        AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyMute,
+            mScope: kAudioDevicePropertyScopeInput,
+            mElement: element
+        )
+    }
+
+    func probeInputVolumeElements(_ deviceID: AudioObjectID) -> [UInt32] {
+        InputVolumeControl.elementFallbackOrder.filter { element in
+            var address = inputVolumeAddress(element: element)
+            guard AudioObjectHasProperty(deviceID, &address) else { return false }
+            var settable: DarwinBoolean = false
+            return AudioObjectIsPropertySettable(deviceID, &address, &settable) == noErr && settable.boolValue
+        }
+    }
+
+    func probeInputMuteElement(_ deviceID: AudioObjectID) -> UInt32? {
+        for element in InputVolumeControl.elementFallbackOrder {
+            var address = inputMuteAddress(element: element)
+            guard AudioObjectHasProperty(deviceID, &address) else { continue }
+            var settable: DarwinBoolean = false
+            guard AudioObjectIsPropertySettable(deviceID, &address, &settable) == noErr,
+                  settable.boolValue else { continue }
+            var value: UInt32 = 0
+            var size = UInt32(MemoryLayout<UInt32>.size)
+            guard AudioObjectGetPropertyData(deviceID, &address, 0, nil, &size, &value) == noErr,
+                  size == UInt32(MemoryLayout<UInt32>.size) else { continue }
+            return element
+        }
+        return nil
+    }
+
     func readHardwareVolume(
         mechanism: HardwareVolumeMechanism,
         deviceID: AudioObjectID
@@ -198,49 +239,130 @@ extension AudioTapEngine {
             &mutableID
         )
         if status == noErr {
+            lastError = nil
             refreshDevices()
             syncInputStateFromHardware()
+        } else {
+            lastError = "Failed to switch input device (OSStatus \(status))"
         }
     }
 
     public func setInputVolume(_ volume: Float) {
-        inputVolume = max(0.0, min(1.0, volume))
+        let clamped = volume.isFinite ? max(0.0, min(1.0, volume)) : InputStateReconciliation.defaultVolume
+        let changed = inputVolume != clamped || (clamped > 0 && inputMuted)
+        inputVolume = clamped
         if inputVolume > 0 && inputMuted { inputMuted = false }
         applyInputVolumeToHardware()
+        if changed {
+            schedulePersistState()
+        }
     }
 
     public func toggleInputMute() {
         inputMuted.toggle()
         applyInputVolumeToHardware()
+        schedulePersistState()
+    }
+
+    func readInputVolumeElement(_ element: UInt32, deviceID: AudioObjectID) -> Float? {
+        var address = inputVolumeAddress(element: element)
+        guard AudioObjectHasProperty(deviceID, &address) else { return nil }
+        var value: Float32 = 0
+        var size = UInt32(MemoryLayout<Float32>.size)
+        guard AudioObjectGetPropertyData(deviceID, &address, 0, nil, &size, &value) == noErr,
+              size == UInt32(MemoryLayout<Float32>.size),
+              value.isFinite else { return nil }
+        return max(0.0, min(1.0, value))
+    }
+
+    func readInputMuteElement(_ element: UInt32, deviceID: AudioObjectID) -> Bool? {
+        var address = inputMuteAddress(element: element)
+        guard AudioObjectHasProperty(deviceID, &address) else { return nil }
+        var value: UInt32 = 0
+        var size = UInt32(MemoryLayout<UInt32>.size)
+        guard AudioObjectGetPropertyData(deviceID, &address, 0, nil, &size, &value) == noErr,
+              size == UInt32(MemoryLayout<UInt32>.size) else { return nil }
+        return value != 0
+    }
+
+    func writeInputVolumeElement(_ volume: Float, element: UInt32, deviceID: AudioObjectID) -> Bool {
+        var address = inputVolumeAddress(element: element)
+        guard AudioObjectHasProperty(deviceID, &address) else { return false }
+        let safeVolume = volume.isFinite ? max(0.0, min(1.0, volume)) : InputStateReconciliation.defaultVolume
+        var value: Float32 = safeVolume
+        return AudioObjectSetPropertyData(
+            deviceID,
+            &address,
+            0,
+            nil,
+            UInt32(MemoryLayout<Float32>.size),
+            &value
+        ) == noErr
+    }
+
+    func writeInputMuteElement(_ muted: Bool, element: UInt32, deviceID: AudioObjectID) -> Bool {
+        var address = inputMuteAddress(element: element)
+        guard AudioObjectHasProperty(deviceID, &address) else { return false }
+        var value: UInt32 = muted ? 1 : 0
+        return AudioObjectSetPropertyData(
+            deviceID,
+            &address,
+            0,
+            nil,
+            UInt32(MemoryLayout<UInt32>.size),
+            &value
+        ) == noErr
     }
 
     func syncInputStateFromHardware() {
         guard let dev = defaultInputDevice else { return }
-        var addr = AudioObjectPropertyAddress(
-            mSelector: kAudioDevicePropertyVolumeScalar,
-            mScope: kAudioDevicePropertyScopeInput,
-            mElement: kAudioObjectPropertyElementMain
+        let elements = dev.inputVolumeElements.isEmpty
+            ? InputVolumeControl.elementFallbackOrder
+            : dev.inputVolumeElements
+        let hardwareVolume = InputVolumeControl.attemptRead(elements: elements) { element in
+            readInputVolumeElement(element, deviceID: dev.objectID)
+        }?.value
+        let hardwareMuted = dev.hardwareMuteElement.flatMap { element in
+            readInputMuteElement(element, deviceID: dev.objectID)
+        }
+        let resolved = InputStateReconciliation.resolve(
+            hardwareVolume: hardwareVolume,
+            hardwareMuted: hardwareMuted,
+            storedVolume: inputVolume,
+            storedMuted: inputMuted
         )
-        var vol: Float32 = inputVolume
-        var size = UInt32(MemoryLayout<Float32>.size)
-        if AudioObjectGetPropertyData(dev.objectID, &addr, 0, nil, &size, &vol) == noErr {
-            inputVolume = max(0.0, min(1.0, vol))
+        if inputVolume != resolved.volume || inputMuted != resolved.muted {
+            inputVolume = resolved.volume
+            inputMuted = resolved.muted
+            schedulePersistState()
         }
     }
 
     func applyInputVolumeToHardware() {
         guard let dev = defaultInputDevice else { return }
-        var mutableVol: Float32 = inputMuted ? 0.0 : inputVolume
-        var addr = AudioObjectPropertyAddress(
-            mSelector: kAudioDevicePropertyVolumeScalar,
-            mScope: kAudioDevicePropertyScopeInput,
-            mElement: kAudioObjectPropertyElementMain
+        let elements = dev.inputVolumeElements.isEmpty
+            ? InputVolumeControl.elementFallbackOrder
+            : dev.inputVolumeElements
+
+        var hardwareMuteApplied = false
+        if let muteElement = dev.hardwareMuteElement {
+            if writeInputMuteElement(inputMuted, element: muteElement, deviceID: dev.objectID) {
+                hardwareMuteApplied = true
+            } else {
+                logger.error("Input hardware mute write failed for device; encoding mute as volume zero")
+            }
+        }
+
+        let volumeToWrite = InputStateReconciliation.volumeToWrite(
+            volume: inputVolume,
+            muted: inputMuted,
+            hardwareMuteApplied: hardwareMuteApplied
         )
-        if AudioObjectHasProperty(dev.objectID, &addr) {
-            AudioObjectSetPropertyData(dev.objectID, &addr, 0, nil, UInt32(MemoryLayout<Float32>.size), &mutableVol)
-        } else {
-            addr.mElement = 1
-            AudioObjectSetPropertyData(dev.objectID, &addr, 0, nil, UInt32(MemoryLayout<Float32>.size), &mutableVol)
+        let writtenElement = InputVolumeControl.attemptWrite(elements: elements) { element in
+            writeInputVolumeElement(volumeToWrite, element: element, deviceID: dev.objectID)
+        }
+        if writtenElement == nil {
+            logger.error("Input hardware volume write failed for device")
         }
     }
 

@@ -4,20 +4,36 @@ import Foundation
 /// Master output state persisted across launches. Missing fields decode with
 /// the same defaults used by `AudioTapEngine` so older payloads stay usable.
 public struct PersistedMasterState: Codable, Equatable, Sendable {
-    public static let standard = PersistedMasterState(volume: 0.75, muted: false, balance: 0)
+    public static let standard = PersistedMasterState(
+        volume: 0.75,
+        muted: false,
+        balance: 0,
+        inputVolume: 0.8,
+        inputMuted: false
+    )
 
     public var volume: Float
     public var muted: Bool
     public var balance: Float
+    public var inputVolume: Float
+    public var inputMuted: Bool
 
     private enum CodingKeys: String, CodingKey {
-        case volume, muted, balance
+        case volume, muted, balance, inputVolume, inputMuted
     }
 
-    public init(volume: Float, muted: Bool, balance: Float) {
+    public init(
+        volume: Float,
+        muted: Bool,
+        balance: Float,
+        inputVolume: Float = 0.8,
+        inputMuted: Bool = false
+    ) {
         self.volume = volume
         self.muted = muted
         self.balance = balance
+        self.inputVolume = inputVolume
+        self.inputMuted = inputMuted
     }
 
     public init(from decoder: Decoder) throws {
@@ -25,13 +41,17 @@ public struct PersistedMasterState: Codable, Equatable, Sendable {
         volume = try container.decodeIfPresent(Float.self, forKey: .volume) ?? Self.standard.volume
         muted = try container.decodeIfPresent(Bool.self, forKey: .muted) ?? Self.standard.muted
         balance = try container.decodeIfPresent(Float.self, forKey: .balance) ?? Self.standard.balance
+        inputVolume = try container.decodeIfPresent(Float.self, forKey: .inputVolume) ?? Self.standard.inputVolume
+        inputMuted = try container.decodeIfPresent(Bool.self, forKey: .inputMuted) ?? Self.standard.inputMuted
     }
 
     public func validated() -> PersistedMasterState {
         PersistedMasterState(
             volume: volume.isFinite ? max(0, min(1, volume)) : Self.standard.volume,
             muted: muted,
-            balance: balance.isFinite ? max(-1, min(1, balance)) : Self.standard.balance
+            balance: balance.isFinite ? max(-1, min(1, balance)) : Self.standard.balance,
+            inputVolume: inputVolume.isFinite ? max(0, min(1, inputVolume)) : Self.standard.inputVolume,
+            inputMuted: inputMuted
         )
     }
 }
