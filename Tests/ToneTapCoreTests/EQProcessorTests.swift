@@ -355,6 +355,26 @@ struct EQProcessorTests {
         #expect(abs(EQProcessor.limitSample(1_000) - ceiling) < 1e-4)
     }
 
+    @Test("Vectorized limiter matches scalar curve across chunk boundaries")
+    func vectorizedLimiterChunkParity() {
+        let processor = EQProcessor(sampleRate: 48_000)
+        processor.setGain(4.0)
+        // 1400 interleaved samples spans multiple 256-sample limiter chunks and
+        // includes values below, near, and above the soft-knee threshold.
+        let frames = 700
+        let input: [Float] = (0..<(frames * 2)).map { index in
+            let value = sin(Float(index) * 0.031) * 0.35
+            return index % 17 == 0 ? value * 3.0 : value
+        }
+        withStereoBuffers(input: input) { inputList, outputList, outData in
+            processor.process(input: inputList.unsafePointer, output: outputList.unsafeMutablePointer)
+            for index in input.indices {
+                let expected = EQProcessor.limitSample(input[index] * 4.0)
+                #expect(abs(outData[index] - expected) < 1e-4)
+            }
+        }
+    }
+
     @Test("Soft limiter matches across interleaved and non-interleaved buffers")
     func limiterBufferLayoutParity() {
         let frames = 8

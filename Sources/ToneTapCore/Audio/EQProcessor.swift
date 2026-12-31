@@ -93,15 +93,22 @@ public final class EQProcessor: @unchecked Sendable {
         return setupDestructionCount
     }
 
-    private var setupsL: [vDSP_biquad_Setup?] = Array(repeating: nil, count: 10)
-    private var setupsR: [vDSP_biquad_Setup?] = Array(repeating: nil, count: 10)
+    private static let biquadDelayLength = 4
+    private static let limiterChunkSize = 256
+
+    // Flat, preallocated tables avoid Swift array/bounds/retain traffic in the
+    // real-time callback. Contents are swapped under `lock`; the table memory
+    // itself never reallocates after init.
+    private let setupsL: UnsafeMutablePointer<vDSP_biquad_Setup?>
+    private let setupsR: UnsafeMutablePointer<vDSP_biquad_Setup?>
     private var hpfSetupL: vDSP_biquad_Setup?
     private var hpfSetupR: vDSP_biquad_Setup?
-
-    private var delayL: [[Float]] = Array(repeating: [Float](repeating: 0, count: 4), count: 10)
-    private var delayR: [[Float]] = Array(repeating: [Float](repeating: 0, count: 4), count: 10)
-    private var hpfDelayL: [Float] = [Float](repeating: 0, count: 4)
-    private var hpfDelayR: [Float] = [Float](repeating: 0, count: 4)
+    private let delayL: UnsafeMutablePointer<Float>
+    private let delayR: UnsafeMutablePointer<Float>
+    private let hpfDelayL: UnsafeMutablePointer<Float>
+    private let hpfDelayR: UnsafeMutablePointer<Float>
+    private let limiterScratchA: UnsafeMutablePointer<Float>
+    private let limiterScratchB: UnsafeMutablePointer<Float>
 
     public convenience init(sampleRate: Double) {
         self.init(sampleRate: sampleRate, setupFactory: Self.makeBiquadSetup)
@@ -114,6 +121,25 @@ public final class EQProcessor: @unchecked Sendable {
         self.lock.initialize(to: os_unfair_lock_s())
         self.configLock = UnsafeMutablePointer<os_unfair_lock_s>.allocate(capacity: 1)
         self.configLock.initialize(to: os_unfair_lock_s())
+
+        let bandCount = Self.frequencies.count
+        setupsL = .allocate(capacity: bandCount)
+        setupsL.initialize(repeating: nil, count: bandCount)
+        setupsR = .allocate(capacity: bandCount)
+        setupsR.initialize(repeating: nil, count: bandCount)
+        delayL = .allocate(capacity: bandCount * Self.biquadDelayLength)
+        delayL.initialize(repeating: 0, count: bandCount * Self.biquadDelayLength)
+        delayR = .allocate(capacity: bandCount * Self.biquadDelayLength)
+        delayR.initialize(repeating: 0, count: bandCount * Self.biquadDelayLength)
+        hpfDelayL = .allocate(capacity: Self.biquadDelayLength)
+        hpfDelayL.initialize(repeating: 0, count: Self.biquadDelayLength)
+        hpfDelayR = .allocate(capacity: Self.biquadDelayLength)
+        hpfDelayR.initialize(repeating: 0, count: Self.biquadDelayLength)
+        limiterScratchA = .allocate(capacity: Self.limiterChunkSize)
+        limiterScratchA.initialize(repeating: 0, count: Self.limiterChunkSize)
+        limiterScratchB = .allocate(capacity: Self.limiterChunkSize)
+        limiterScratchB.initialize(repeating: 0, count: Self.limiterChunkSize)
+
         configure(bandsDB: Array(repeating: 0, count: 10), preampDB: 0, highPassHz: 20, enabled: true)
     }
 
@@ -125,10 +151,29 @@ public final class EQProcessor: @unchecked Sendable {
     }
 
     deinit {
-        for s in setupsL { if let s { vDSP_biquad_DestroySetup(s) } }
-        for s in setupsR { if let s { vDSP_biquad_DestroySetup(s) } }
+        let bandCount = Self.frequencies.count
+        for index in 0..<bandCount {
+            if let setup = setupsL[index] { vDSP_biquad_DestroySetup(setup) }
+            if let setup = setupsR[index] { vDSP_biquad_DestroySetup(setup) }
+        }
         if let hpfSetupL { vDSP_biquad_DestroySetup(hpfSetupL) }
         if let hpfSetupR { vDSP_biquad_DestroySetup(hpfSetupR) }
+        setupsL.deinitialize(count: bandCount)
+        setupsL.deallocate()
+        setupsR.deinitialize(count: bandCount)
+        setupsR.deallocate()
+        delayL.deinitialize(count: bandCount * Self.biquadDelayLength)
+        delayL.deallocate()
+        delayR.deinitialize(count: bandCount * Self.biquadDelayLength)
+        delayR.deallocate()
+        hpfDelayL.deinitialize(count: Self.biquadDelayLength)
+        hpfDelayL.deallocate()
+        hpfDelayR.deinitialize(count: Self.biquadDelayLength)
+        hpfDelayR.deallocate()
+        limiterScratchA.deinitialize(count: Self.limiterChunkSize)
+        limiterScratchA.deallocate()
+        limiterScratchB.deinitialize(count: Self.limiterChunkSize)
+        limiterScratchB.deallocate()
         configLock.deinitialize(count: 1)
         configLock.deallocate()
         lock.deinitialize(count: 1)
@@ -372,21 +417,19 @@ public final class EQProcessor: @unchecked Sendable {
         let inBuffers = UnsafeMutableAudioBufferListPointer(UnsafeMutablePointer(mutating: input))
         let outBuffers = UnsafeMutableAudioBufferListPointer(output)
 
-        // Always initialize every output buffer so early exits and unsupported
-        // layouts produce defined silence, never stale or partially written audio.
-        for outBuf in outBuffers {
-            if let data = outBuf.mData, outBuf.mDataByteSize > 0 {
-                memset(data, 0, Int(outBuf.mDataByteSize))
-            }
-        }
-
         guard !outBuffers.isEmpty,
               inputBufferOffset >= 0,
-              inputBufferOffset < inBuffers.count else { return }
+              inputBufferOffset < inBuffers.count else {
+            zeroOutputs(outBuffers)
+            return
+        }
 
         let outCount = outBuffers.count
         let inCount = inBuffers.count - inputBufferOffset
-        guard inCount > 0 else { return }
+        guard inCount > 0 else {
+            zeroOutputs(outBuffers)
+            return
+        }
 
         // Determine input layout/channels without assuming buffer index == channel.
         // A single buffer is interleaved (or mono); multiple buffers must be
@@ -396,38 +439,59 @@ public final class EQProcessor: @unchecked Sendable {
         let inputChannels: Int
         if inCount == 1 {
             let channels = Int(inBuffers[inputBufferOffset].mNumberChannels)
-            guard channels >= 1, channels <= 2 else { return }
+            guard channels >= 1, channels <= 2 else {
+                zeroOutputs(outBuffers)
+                return
+            }
             inputIsPlanar = false
             inputChannels = channels
         } else {
-            guard inCount == 2 else { return }
+            guard inCount == 2 else {
+                zeroOutputs(outBuffers)
+                return
+            }
             for index in inputBufferOffset..<inBuffers.count {
-                guard inBuffers[index].mNumberChannels == 1 else { return }
+                guard inBuffers[index].mNumberChannels == 1 else {
+                    zeroOutputs(outBuffers)
+                    return
+                }
             }
             inputIsPlanar = true
-            inputChannels = inCount
+            inputChannels = 2
         }
 
         let outputIsPlanar: Bool
         let outputChannels: Int
         if outCount == 1 {
             let channels = Int(outBuffers[0].mNumberChannels)
-            guard channels >= 1 else { return }
+            guard channels >= 1 else {
+                zeroOutputs(outBuffers)
+                return
+            }
             outputIsPlanar = false
             outputChannels = channels
         } else {
             for index in 0..<outCount {
-                guard outBuffers[index].mNumberChannels == 1 else { return }
+                guard outBuffers[index].mNumberChannels == 1 else {
+                    zeroOutputs(outBuffers)
+                    return
+                }
             }
             outputIsPlanar = true
             outputChannels = outCount
         }
 
         // Stereo input cannot be mapped into a single output channel.
-        if inputChannels == 2 && outputChannels < 2 { return }
+        if inputChannels == 2 && outputChannels < 2 {
+            zeroOutputs(outBuffers)
+            return
+        }
         // Stereo interleaved and planar layouts are not converted; fall back to
         // silence. Mono input is compatible with either output layout.
-        if inputChannels == 2 && inputIsPlanar != outputIsPlanar { return }
+        if inputChannels == 2 && inputIsPlanar != outputIsPlanar {
+            zeroOutputs(outBuffers)
+            return
+        }
 
         let locked = os_unfair_lock_trylock(lock)
         defer {
@@ -440,7 +504,6 @@ public final class EQProcessor: @unchecked Sendable {
         let gain = linearGain * preampGain
         let leftGain = gain * (balance > 0 ? max(0.0, 1.0 - balance) : 1.0)
         let rightGain = gain * (balance < 0 ? max(0.0, 1.0 + balance) : 1.0)
-        var blockPeak: Float = 0.0
 
         if !outputIsPlanar {
             let inBuf = inBuffers[inputBufferOffset]
@@ -448,11 +511,32 @@ public final class EQProcessor: @unchecked Sendable {
             guard let inRaw = inBuf.mData,
                   let outRaw = outBuf.mData,
                   inBuf.mDataByteSize > 0,
-                  outBuf.mDataByteSize > 0 else { return }
+                  outBuf.mDataByteSize > 0 else {
+                zeroOutputs(outBuffers)
+                return
+            }
+            if inRaw == outRaw {
+                // In-place processing is unsupported; preserve defined silence.
+                zeroOutputs(outBuffers)
+                return
+            }
+
             let inFrames = Int(inBuf.mDataByteSize) / (MemoryLayout<Float>.size * inputChannels)
             let outFrames = Int(outBuf.mDataByteSize) / (MemoryLayout<Float>.size * outputChannels)
             let frameCount = min(inFrames, outFrames)
-            guard frameCount > 0 else { return }
+            guard frameCount > 0 else {
+                zeroOutputs(outBuffers)
+                return
+            }
+
+            let outBytesExact = outFrames * outputChannels * MemoryLayout<Float>.size == Int(outBuf.mDataByteSize)
+            let fullyWritten = outputChannels <= 2
+                && (inputChannels == outputChannels || inputChannels == 1)
+                && frameCount == outFrames
+                && outBytesExact
+            if !fullyWritten {
+                zeroOutputs(outBuffers)
+            }
 
             let inPtr = inRaw.assumingMemoryBound(to: Float.self)
             let outPtr = outRaw.assumingMemoryBound(to: Float.self)
@@ -460,7 +544,7 @@ public final class EQProcessor: @unchecked Sendable {
                 memcpy(outPtr, inPtr, frameCount * outputChannels * MemoryLayout<Float>.size)
             } else if inputChannels == 1 {
                 // Mono source duplicated to the first two output channels; any
-                // additional channels stay zeroed from the initialization pass.
+                // additional channels stay zeroed.
                 for frame in 0..<frameCount {
                     let sample = inPtr[frame]
                     let base = frame * outputChannels
@@ -484,20 +568,36 @@ public final class EQProcessor: @unchecked Sendable {
             let rightPtr = outPtr.advanced(by: 1)
             if locked && eqEnabled {
                 if hpfEnabled, let hpfL = hpfSetupL {
-                    vDSP_biquad(hpfL, &hpfDelayL, outPtr, stride, outPtr, stride, vDSP_Length(frameCount))
+                    vDSP_biquad(hpfL, hpfDelayL, outPtr, stride, outPtr, stride, vDSP_Length(frameCount))
                 }
-                for band in 0..<setupsL.count {
+                for band in 0..<Self.frequencies.count {
                     if let setup = setupsL[band] {
-                        vDSP_biquad(setup, &delayL[band], outPtr, stride, outPtr, stride, vDSP_Length(frameCount))
+                        vDSP_biquad(
+                            setup,
+                            delayL.advanced(by: band * Self.biquadDelayLength),
+                            outPtr,
+                            stride,
+                            outPtr,
+                            stride,
+                            vDSP_Length(frameCount)
+                        )
                     }
                 }
                 if hasRightChannel {
                     if hpfEnabled, let hpfR = hpfSetupR {
-                        vDSP_biquad(hpfR, &hpfDelayR, rightPtr, stride, rightPtr, stride, vDSP_Length(frameCount))
+                        vDSP_biquad(hpfR, hpfDelayR, rightPtr, stride, rightPtr, stride, vDSP_Length(frameCount))
                     }
-                    for band in 0..<setupsR.count {
+                    for band in 0..<Self.frequencies.count {
                         if let setup = setupsR[band] {
-                            vDSP_biquad(setup, &delayR[band], rightPtr, stride, rightPtr, stride, vDSP_Length(frameCount))
+                            vDSP_biquad(
+                                setup,
+                                delayR.advanced(by: band * Self.biquadDelayLength),
+                                rightPtr,
+                                stride,
+                                rightPtr,
+                                stride,
+                                vDSP_Length(frameCount)
+                            )
                         }
                     }
                 }
@@ -510,84 +610,123 @@ public final class EQProcessor: @unchecked Sendable {
                 vDSP_vsmul(rightPtr, stride, &rg, rightPtr, stride, vDSP_Length(frameCount))
             }
 
-            for frame in 0..<frameCount {
-                let base = frame * outputChannels
-                let leftSample = Self.limitSample(outPtr[base])
-                outPtr[base] = leftSample
-                var peak = abs(leftSample)
-                if hasRightChannel {
-                    let rightSample = Self.limitSample(outPtr[base + 1])
-                    outPtr[base + 1] = rightSample
-                    peak = max(peak, abs(rightSample))
-                }
-                if peak > blockPeak { blockPeak = peak }
-            }
-            publishPeak(blockPeak)
+            let peak = applyLimiter(to: outPtr, count: frameCount * outputChannels)
+            publishPeak(peak)
             return
         }
 
         // Planar (non-interleaved) path: one mono buffer per channel.
         let channelsToWrite = (inputChannels == 1 && outCount >= 2) ? 2 : inputChannels
-        guard channelsToWrite <= outCount else { return }
+        guard channelsToWrite <= outCount else {
+            zeroOutputs(outBuffers)
+            return
+        }
 
         var frameCount = Int.max
-        var resolvedIn0: UnsafeMutableRawPointer?
-        var resolvedIn1: UnsafeMutableRawPointer?
+        var in0Data: UnsafeMutableRawPointer?
+        var in1Data: UnsafeMutableRawPointer?
         for index in 0..<inCount {
             let buf = inBuffers[inputBufferOffset + index]
-            guard let data = buf.mData, buf.mDataByteSize > 0 else { return }
+            guard let data = buf.mData, buf.mDataByteSize > 0 else {
+                zeroOutputs(outBuffers)
+                return
+            }
             let frames = Int(buf.mDataByteSize) / MemoryLayout<Float>.size
             frameCount = min(frameCount, frames)
-            if index == 0 { resolvedIn0 = data }
-            if index == 1 { resolvedIn1 = data }
+            if index == 0 { in0Data = data }
+            if index == 1 { in1Data = data }
         }
-        var resolvedOut0: UnsafeMutableRawPointer?
-        var resolvedOut1: UnsafeMutableRawPointer?
+        var out0Data: UnsafeMutableRawPointer?
+        var out1Data: UnsafeMutableRawPointer?
         for channel in 0..<channelsToWrite {
             let buf = outBuffers[channel]
-            guard let data = buf.mData, buf.mDataByteSize > 0 else { return }
+            guard let data = buf.mData, buf.mDataByteSize > 0 else {
+                zeroOutputs(outBuffers)
+                return
+            }
             let frames = Int(buf.mDataByteSize) / MemoryLayout<Float>.size
             frameCount = min(frameCount, frames)
-            if channel == 0 { resolvedOut0 = data }
-            if channel == 1 { resolvedOut1 = data }
+            if channel == 0 { out0Data = data }
+            if channel == 1 { out1Data = data }
         }
         guard frameCount > 0,
-              let in0 = resolvedIn0,
-              let out0 = resolvedOut0 else { return }
-        let in1 = inputChannels == 2 ? resolvedIn1 : resolvedIn0
-        let out1 = channelsToWrite == 2 ? resolvedOut1 : nil
-        if channelsToWrite == 2, in1 == nil || out1 == nil { return }
+              let in0 = in0Data,
+              let out0 = out0Data else {
+            zeroOutputs(outBuffers)
+            return
+        }
+        let in1Source = inputChannels == 2 ? in1Data : in0
+        guard let in1Source,
+              channelsToWrite == 1 || out1Data != nil else {
+            zeroOutputs(outBuffers)
+            return
+        }
+        if in0 == out0 || in0 == out1Data || in1Source == out0 || in1Source == out1Data {
+            zeroOutputs(outBuffers)
+            return
+        }
+
+        var fullyWritten = outCount == channelsToWrite
+        if fullyWritten {
+            let exactBytes = frameCount * MemoryLayout<Float>.size
+            for channel in 0..<outCount {
+                if Int(outBuffers[channel].mDataByteSize) != exactBytes {
+                    fullyWritten = false
+                    break
+                }
+            }
+        }
+        if !fullyWritten {
+            zeroOutputs(outBuffers)
+        }
 
         let in0Ptr = in0.assumingMemoryBound(to: Float.self)
+        let in1Ptr = in1Source.assumingMemoryBound(to: Float.self)
         let out0Ptr = out0.assumingMemoryBound(to: Float.self)
         memcpy(out0Ptr, in0Ptr, frameCount * MemoryLayout<Float>.size)
         var out1Ptr: UnsafeMutablePointer<Float>?
-        if let out1 {
-            guard let in1 else { return }
+        if channelsToWrite == 2, let out1 = out1Data {
             let dst = out1.assumingMemoryBound(to: Float.self)
-            memcpy(dst, in1.assumingMemoryBound(to: Float.self), frameCount * MemoryLayout<Float>.size)
+            memcpy(dst, in1Ptr, frameCount * MemoryLayout<Float>.size)
             out1Ptr = dst
         }
 
+        var blockPeak: Float = 0
         for channel in 0..<channelsToWrite {
-            guard let outPtr = channel == 0 ? out0Ptr : out1Ptr else { continue }
+            let outPtr = channel == 0 ? out0Ptr : out1Ptr!
             if locked && eqEnabled {
                 if channel == 0 {
                     if hpfEnabled, let hpfL = hpfSetupL {
-                        vDSP_biquad(hpfL, &hpfDelayL, outPtr, 1, outPtr, 1, vDSP_Length(frameCount))
+                        vDSP_biquad(hpfL, hpfDelayL, outPtr, 1, outPtr, 1, vDSP_Length(frameCount))
                     }
-                    for band in 0..<setupsL.count {
+                    for band in 0..<Self.frequencies.count {
                         if let setup = setupsL[band] {
-                            vDSP_biquad(setup, &delayL[band], outPtr, 1, outPtr, 1, vDSP_Length(frameCount))
+                            vDSP_biquad(
+                                setup,
+                                delayL.advanced(by: band * Self.biquadDelayLength),
+                                outPtr,
+                                1,
+                                outPtr,
+                                1,
+                                vDSP_Length(frameCount)
+                            )
                         }
                     }
                 } else {
                     if hpfEnabled, let hpfR = hpfSetupR {
-                        vDSP_biquad(hpfR, &hpfDelayR, outPtr, 1, outPtr, 1, vDSP_Length(frameCount))
+                        vDSP_biquad(hpfR, hpfDelayR, outPtr, 1, outPtr, 1, vDSP_Length(frameCount))
                     }
-                    for band in 0..<setupsR.count {
+                    for band in 0..<Self.frequencies.count {
                         if let setup = setupsR[band] {
-                            vDSP_biquad(setup, &delayR[band], outPtr, 1, outPtr, 1, vDSP_Length(frameCount))
+                            vDSP_biquad(
+                                setup,
+                                delayR.advanced(by: band * Self.biquadDelayLength),
+                                outPtr,
+                                1,
+                                outPtr,
+                                1,
+                                vDSP_Length(frameCount)
+                            )
                         }
                     }
                 }
@@ -596,14 +735,72 @@ public final class EQProcessor: @unchecked Sendable {
             var chGain: Float = (channel == 0) ? leftGain : rightGain
             vDSP_vsmul(outPtr, 1, &chGain, outPtr, 1, vDSP_Length(frameCount))
 
-            for frame in 0..<frameCount {
-                let sample = Self.limitSample(outPtr[frame])
-                outPtr[frame] = sample
-                let magnitude = abs(sample)
-                if magnitude > blockPeak { blockPeak = magnitude }
-            }
+            let peak = applyLimiter(to: outPtr, count: frameCount)
+            if peak > blockPeak { blockPeak = peak }
         }
         publishPeak(blockPeak)
+    }
+
+    @inline(__always)
+    private func zeroOutputs(_ outBuffers: UnsafeMutableAudioBufferListPointer) {
+        for outBuf in outBuffers {
+            if let data = outBuf.mData, outBuf.mDataByteSize > 0 {
+                memset(data, 0, Int(outBuf.mDataByteSize))
+            }
+        }
+    }
+
+    /// Peak-measured soft limiter: below the threshold no per-sample work runs,
+    /// and over-threshold chunks use vForce/vDSP plus a cheap sign restore.
+    @inline(__always)
+    private func applyLimiter(to samples: UnsafeMutablePointer<Float>, count: Int) -> Float {
+        guard count > 0 else { return 0 }
+        var peak: Float = 0
+        vDSP_maxmgv(samples, 1, &peak, vDSP_Length(count))
+        if peak <= Self.limiterThreshold {
+            return peak
+        }
+        var finalPeak: Float = 0
+        var offset = 0
+        while offset < count {
+            let chunkCount = min(Self.limiterChunkSize, count - offset)
+            let chunk = samples.advanced(by: offset)
+            var chunkPeak: Float = 0
+            vDSP_maxmgv(chunk, 1, &chunkPeak, vDSP_Length(chunkCount))
+            if chunkPeak > Self.limiterThreshold {
+                applyLimiterChunk(chunk, count: chunkCount)
+                vDSP_maxmgv(chunk, 1, &chunkPeak, vDSP_Length(chunkCount))
+            }
+            if chunkPeak > finalPeak { finalPeak = chunkPeak }
+            offset += chunkCount
+        }
+        return finalPeak
+    }
+
+    private func applyLimiterChunk(_ samples: UnsafeMutablePointer<Float>, count: Int) {
+        let threshold = Self.limiterThreshold
+        let kneeWidth = Self.limiterCeiling - threshold
+        var count32 = Int32(count)
+        var negativeThreshold = -threshold
+        var zero: Float = 0
+        var inverseKnee = 1.0 / kneeWidth
+        var knee = kneeWidth
+        var thresholdValue = threshold
+
+        vDSP_vabs(samples, 1, limiterScratchA, 1, vDSP_Length(count))
+        vDSP_vsadd(limiterScratchA, 1, &negativeThreshold, limiterScratchA, 1, vDSP_Length(count))
+        vDSP_vthr(limiterScratchA, 1, &zero, limiterScratchA, 1, vDSP_Length(count))
+        vDSP_vsmul(limiterScratchA, 1, &inverseKnee, limiterScratchA, 1, vDSP_Length(count))
+        vvtanhf(limiterScratchB, limiterScratchA, &count32)
+        vDSP_vsmul(limiterScratchB, 1, &knee, limiterScratchB, 1, vDSP_Length(count))
+        vDSP_vsadd(limiterScratchB, 1, &thresholdValue, limiterScratchB, 1, vDSP_Length(count))
+        vDSP_vabs(samples, 1, limiterScratchA, 1, vDSP_Length(count))
+        vDSP_vmin(limiterScratchA, 1, limiterScratchB, 1, limiterScratchB, 1, vDSP_Length(count))
+        for index in 0..<count {
+            let magnitude = limiterScratchB[index]
+            let original = samples[index]
+            samples[index] = original < 0 ? -magnitude : magnitude
+        }
     }
 
     static func peakingCoefficients(sampleRate: Double, freq: Double, gainDB: Double, q: Double) -> [Double] {

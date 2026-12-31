@@ -163,8 +163,8 @@ Priority counts: **P0 = 2**, **P1 = 13**, **P2 = 13**, **P3 = 6**.
   - `magicBoost` added to `EQResponse.responseDB`/`responseCurveDB` (bypass returns boost only; enabled adds boost + preamp/bands/HPF) and passed from side panel; graph split into `Equatable` child keyed on DSP inputs/palette/drag/size so unrelated engine updates skip recompute; trig hoisted per curve point; parity tests for bypass/enabled graph vs DSP; baseline/after recorded in `docs/PROFILING.md` (trig hoist negligible; caching structural).
 - [x] **F16 — Per-row meter observables** (P2, M) — **DONE**
   - `MeterLevelsModel` owns per-bundleID `MeterRowModel` observables; `AppLevelMeterView` observes only its row; test verifies sibling rows do not publish on another row's change; manual UI CPU capture remains on the validation checklist (`docs/PROFILING.md`).
-- [ ] **F17 — Real-time callback hot path** (P2, M/L)
-  - Coordinate with `U1` layouts. Remove redundant `memset` on fully-written paths; `vDSP_maxmgv` peak + skip limiter loop below threshold; vectorize limiter on over-threshold tail; prebuild flat `UnsafeMutablePointer` setup/delay tables in `configure()`. Validate RT safety (no alloc/locks/logging) + callback timing/missed cycles via Instruments. Drop/defer micro-optimizations if measured negligible.
+- [x] **F17 — Real-time callback hot path** (P2, M/L) — **DONE**
+  - Flat preallocated setup/delay tables + scratch buffers; redundant `memset` skipped on fully written common paths; `vDSP_maxmgv` peak skips limiter loop below threshold; over-threshold chunks vectorized (`vvtanhf` + sign restore); chunk-parity test; measured bypass 1.52→0.89 µs, 10-band 56.0→54.4 µs, overdrive 57.5→56.3 µs (`docs/PROFILING.md`); Instruments callback/missed-cycle validation remains manual.
 - [ ] **F20 — Status item dedupe/caching** (P2, S)
   - Cache symbol images, drop redundant `receive(on:)`, deduplicate `(muted, rounded percent)`.
 - [ ] **F21 — Lazy HUD creation** (P2, S)
@@ -366,4 +366,5 @@ Update this log after each committed fix so work can resume after an interruptio
 | F18 device refresh empty/failure | Done | `457cb2f` | Zero-size/empty query reconciles empty devices/defaults/observers; query errors log+surface and clear stale state; recovery clears query error; policy tests; 93 tests pass |
 | U5 profiling gate started | In progress | — | `ToneTapBench` added (`Swift run -c release ToneTapBench`); baseline captured in `docs/PROFILING.md`; runtime/UI CoreAudio metrics require manual macOS validation |
 | F15 EQ curve/Magic Boost | Done | `64f6c01` | Magic Boost parity in response/curve + view; Equatable curve child caches recompute; trig hoisted; tests added; bench ~9.1→9.3 µs (noise; caching structural); 94 tests pass |
-| F16 per-row meters | Done | (this commit) | Per-bundleID `MeterRowModel` observables; UI meters observe only their row; publication isolation test added; manual Instruments UI capture pending; 94 tests pass |
+| F16 per-row meters | Done | `33097e5` | Per-bundleID `MeterRowModel` observables; UI meters observe only their row; publication isolation test added; manual Instruments UI capture pending; 94 tests pass |
+| F17 RT hot path | Done | (this commit) | Flat setup/delay/scratch pointers; memset only when unwritten; maxmgv skip + vectorized limiter; parity test; bench bypass -41%, 10-band -3%, overdrive -2%; RT-safety audit; 95 tests pass |

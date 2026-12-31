@@ -44,6 +44,25 @@ improvement for optimizations that are accepted. At 48 kHz a 512-frame block is
 
 ## After-item measurements
 
+### F17 — Real-time callback hot path
+
+- Changes: flat preallocated setup/delay tables and reusable limiter scratch
+  buffers; redundant full-output `memset` skipped when the common path writes
+  every output byte; peak via `vDSP_maxmgv` so below-threshold blocks skip the
+  limiter loop; over-threshold chunks vectorized with vDSP + `vvtanhf` and a
+  sign-restore pass; limiter parity test spans chunk boundaries.
+- Benchmarks (`swift run -c release ToneTapBench 2000`):
+
+| Case | Before | After | Change |
+|---|---|---|---|
+| `EQProcessor.process` 10-band+HPF 512 fr | 56.0 µs | 54.4 µs | ~-3% |
+| `EQProcessor.process` bypassed 512 fr | 1.52 µs | 0.89 µs | ~-41% (memset skip) |
+| `EQProcessor.process` overdriven 512 fr | 57.5 µs | 56.3 µs | ~-2% |
+
+- RT-safety audit: `process` performs no allocation, no blocking lock (uses
+  `trylock`), and no logging; scratch/tables allocated at init. Callback
+  timing/missed-cycle validation with Instruments remains in the manual matrix.
+
 ### F16 — Per-row meter observables
 
 - Structural change: `MeterLevelsModel` now owns a `MeterRowModel` per bundle ID
