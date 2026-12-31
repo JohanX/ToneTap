@@ -111,7 +111,9 @@ extension AudioTapEngine {
         }
         if pending.contains(.defaultInput) {
             if !refreshedDevices {
-                refreshDevices()
+                if !refreshDefaultInputFlagsFromCache() {
+                    refreshDevices()
+                }
             }
             syncInputStateFromHardware()
         }
@@ -331,7 +333,12 @@ extension AudioTapEngine {
     }
 
     func handleDefaultOutputChanged() {
-        refreshDevices()
+        // Default-output changes only alter which cached device is flagged as
+        // default; avoid re-probing every device's capabilities unless the new
+        // default is not in the cache.
+        if !refreshDefaultOutputFlagsFromCache() {
+            refreshDevices()
+        }
         syncMasterStateFromHardwareIfApplicable()
         applyMasterOutputState()
         reconcileActiveTapsForDeviceChange()

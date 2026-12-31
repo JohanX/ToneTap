@@ -131,6 +131,51 @@ extension AudioTapEngine {
         updateSampleRateObservers()
     }
 
+    /// Updates output default flags from cached capabilities. Returns false if
+    /// the new default is unknown to the cache and a full refresh is required.
+    func refreshDefaultOutputFlagsFromCache() -> Bool {
+        let defaultID = getDefaultDeviceID(selector: kAudioHardwarePropertyDefaultOutputDevice)
+        guard let updated = DefaultDeviceRefreshPolicy.updateOutputDevices(
+            outputDevices,
+            defaultObjectID: defaultID
+        ) else {
+            return false
+        }
+        let previousDefault = defaultOutputDevice
+        let newDefault = updated.first(where: { $0.isDefault })
+        if outputDevices != updated {
+            outputDevices = updated
+        }
+        if defaultOutputDevice != newDefault {
+            defaultOutputDevice = newDefault
+        }
+        if hardwareIdentityChanged(from: previousDefault, to: newDefault) {
+            selectedHardwareVolumeMechanism = nil
+            hardwareEchoSuppressor.reset()
+        }
+        return true
+    }
+
+    /// Updates input default flags from the cached device list without
+    /// re-probing volume/mute/channel capabilities.
+    func refreshDefaultInputFlagsFromCache() -> Bool {
+        let defaultID = getDefaultDeviceID(selector: kAudioHardwarePropertyDefaultInputDevice)
+        guard let updated = DefaultDeviceRefreshPolicy.updateInputDevices(
+            inputDevices,
+            defaultObjectID: defaultID
+        ) else {
+            return false
+        }
+        let newDefault = updated.first(where: { $0.isDefault })
+        if inputDevices != updated {
+            inputDevices = updated
+        }
+        if defaultInputDevice != newDefault {
+            defaultInputDevice = newDefault
+        }
+        return true
+    }
+
     public func refreshRunningApps() {
         let myPID = getpid()
         let allAudioProcesses = queryAudioProcessObjects()

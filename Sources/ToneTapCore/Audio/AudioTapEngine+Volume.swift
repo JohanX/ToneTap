@@ -240,7 +240,9 @@ extension AudioTapEngine {
         )
         if status == noErr {
             lastError = nil
-            refreshDevices()
+            if !refreshDefaultInputFlagsFromCache() {
+                refreshDevices()
+            }
             syncInputStateFromHardware()
         } else {
             lastError = "Failed to switch input device (OSStatus \(status))"

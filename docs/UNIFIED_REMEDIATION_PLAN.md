@@ -173,8 +173,8 @@ Priority counts: **P0 = 2**, **P1 = 13**, **P2 = 13**, **P3 = 6**.
   - `PersistenceSnapshotTracker` + dirty-domain checks encode/write only changed payloads on successful save; immediate engine saves cancel pending debounce and write once (no `saveCustomPreset` double write); `DebouncedPersister` tracks pending state, flush/cancel are no-ops when idle, single task slot; snapshot and debounce tests added.
 - [x] **F23 — Poll allocations/lookups** (P2, S) — **DONE**
   - Structured `ProcessOwnerCacheSignature` replaces per-poll interpolated strings; CoreAudio `proc.bundleID` checked against `byBundle` before `NSRunningApplication` lookup; pinned/tapped sort flags precomputed once per refresh; signature tests added; manual refresh-timing capture pending.
-- [ ] **F24 — Default-device change device probing** (P2, S)
-  - Avoid full capability re-probe on default change (update default flags from cache or cache capabilities until device list property changes).
+- [x] **F24 — Default-device change device probing** (P2, S) — **DONE**
+  - `DefaultDeviceRefreshPolicy` updates output/input default flags + ordering from cached devices (preserving capabilities/UIDs) and falls back to full refresh only when new default is missing; default output/input handlers use cache; tests added; manual default-change timing capture pending.
 
 **Phase 3 exit criteria:** each perf item has before/after evidence; EQ graph reflects Magic Boost and updates only on DSP change; meters update per-row; RT callback has no common-case per-sample Swift limiter loop and no RT-safety regressions; UI drag/refresh idle CPU improved or unchanged (no regressions accepted without data).
 
@@ -371,4 +371,5 @@ Update this log after each committed fix so work can resume after an interruptio
 | F20 status item dedupe | Done | `12500b7` | Cached symbol images/font, dropped redundant receive(on:), `StatusItemPresentation` dedupe + test; manual menu-bar CPU capture pending; 96 tests pass |
 | F21 lazy HUD | Done | `0ab5742` | HUD created only on first media-key show or software-volume activation; launch-time creation removed; build verified; manual idle-memory capture pending; 96 tests pass |
 | F22 persistence efficiency | Done | `1dc450c` | Dirty-domain snapshot tracker; only changed payloads encoded/written; immediate saves cancel debounce (no double write); flush only pending; tests added; 98 tests pass |
-| F23 poll allocations/lookups | Done | (this commit) | Structured owner-cache signature, bundle ID fast path before AppKit lookup, precomputed sort flags; tests added; 99 tests pass |
+| F23 poll allocations/lookups | Done | `9c5ec61` | Structured owner-cache signature, bundle ID fast path before AppKit lookup, precomputed sort flags; tests added; 99 tests pass |
+| F24 default-change probing | Done | (this commit) | Cached default-flag update without capability re-probe, full-refresh fallback if missing; output/input paths updated; tests added; 100 tests pass |

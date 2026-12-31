@@ -44,6 +44,15 @@ improvement for optimizations that are accepted. At 48 kHz a 512-frame block is
 
 ## After-item measurements
 
+### F24 — Default-device change device probing
+
+- Structural change: `DefaultDeviceRefreshPolicy` updates `isDefault` flags and
+  sorting from the cached device list without re-querying per-device
+  capabilities; `handleDefaultOutputChanged`, default input coalescing, and
+  `setDefaultInputDevice` use the cache and fall back to full `refreshDevices()`
+  only when the new default ID is absent. Flag-preservation and fallback tests
+  added; default-change refresh duration capture remains manual.
+
 ### F23 — Poll allocations/lookups
 
 - Structural change: owner-cache signature is now a structured
