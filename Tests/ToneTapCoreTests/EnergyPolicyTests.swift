@@ -166,5 +166,12 @@ struct EnergyPolicyTests {
         var changedProcesses = base
         changedProcesses.processObjectIDs = [1]
         #expect(changedProcesses != base)
+
+        var withPIDs = base
+        withPIDs.processObjectPIDs = [1: 10, 2: 11]
+        #expect(withPIDs != base)
+        var reusedPID = withPIDs
+        reusedPID.processObjectPIDs = [1: 10, 2: 99]
+        #expect(reusedPID != withPIDs)
     }
 }

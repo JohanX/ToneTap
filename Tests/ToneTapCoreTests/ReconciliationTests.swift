@@ -260,6 +260,60 @@ struct ReconciliationTests {
         #expect(ProcessObjectResolution.normalizedTapProcessIDs([7, 3, 7, unknown]) == [3, 7])
     }
 
+    @Test("Live process map rejects reused object IDs with mismatched PIDs")
+    func liveProcessMapRejectsPIDReuse() {
+        // Object 3 was recorded as PID 100 but is now live as PID 999, and
+        // object 99 was recorded under a helper PID but is now a different PID.
+        let live: [AudioObjectID: pid_t] = [7: 100, 3: 999, 42: 300, 99: 1]
+        let expected: [AudioObjectID: pid_t] = [7: 100, 3: 100, 42: 300, 99: 555]
+        let resolved = ProcessObjectResolution.resolve(
+            candidateIDs: [7, 3, 42, 99, 7],
+            livePIDs: live,
+            expectedProcessPIDs: expected,
+            expectedAppPID: 100,
+            fallback: { nil }
+        )
+        #expect(resolved == [7, 42])
+
+        // All candidates invalid/reused: a live fallback object only succeeds
+        // when its PID matches the expected main app PID.
+        let fallbackAccepted = ProcessObjectResolution.resolve(
+            candidateIDs: [3],
+            livePIDs: [3: 999, 50: 100],
+            expectedProcessPIDs: [3: 100],
+            expectedAppPID: 100,
+            fallback: { 50 }
+        )
+        #expect(fallbackAccepted == [50])
+
+        let fallbackRejected = ProcessObjectResolution.resolve(
+            candidateIDs: [3],
+            livePIDs: [3: 999, 50: 777],
+            expectedProcessPIDs: [3: 100],
+            expectedAppPID: 100,
+            fallback: { 50 }
+        )
+        #expect(fallbackRejected.isEmpty)
+
+        // Missing per-object PID metadata falls back to the app main PID.
+        let mainPID = ProcessObjectResolution.resolve(
+            candidateIDs: [5],
+            livePIDs: [5: 100],
+            expectedProcessPIDs: [:],
+            expectedAppPID: 100,
+            fallback: { nil }
+        )
+        #expect(mainPID == [5])
+        let reusedMain = ProcessObjectResolution.resolve(
+            candidateIDs: [5],
+            livePIDs: [5: 101],
+            expectedProcessPIDs: [:],
+            expectedAppPID: 100,
+            fallback: { nil }
+        )
+        #expect(reusedMain.isEmpty)
+    }
+
     @Test("Tap description contains all intended process IDs without duplicates")
     func tapDescriptionIncludesAllProcesses() {
         let description = AudioTapEngine.makeProcessTapDescription(

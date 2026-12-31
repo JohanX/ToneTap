@@ -143,8 +143,8 @@ Priority counts: **P0 = 2**, **P1 = 13**, **P2 = 13**, **P3 = 6**.
   - Shared main→element-1 read/write helpers and pure reconcile/write policy; probes cache input volume elements + hardware mute element; hardware mute used when available with volume-zero fallback; stored volume preserved across muted reads; `setDefaultInputDevice` surfaces failure; input volume/mute persisted in master state with schema-compatible defaults; tests added.
 - [x] **F9 — Ephemeral `pid.*` settings cleanup** (P1, S/M) — **DONE**
   - `EphemeralSettingsPolicy` excludes `pid.*` keys from persistence and from loaded payloads; runtime refresh prunes entries whose process is no longer live (and clears meter state); test covers exit, PID reuse, save/load filtering.
-- [ ] **F10 — Live process map for liveness + poll query removal** (P1, M)
-  - Reuse `queryAudioProcessObjects()` map (`objectID → pid`) for resolution; validate expected app PID(s), fixing PID-reuse acceptance; eliminate per-candidate HAL liveness queries in 2 s poll.
+- [x] **F10 — Live process map for liveness + poll query removal** (P1, M) — **DONE**
+  - `refreshRunningApps` stores fresh `objectID → pid` map and per-app expected process PIDs on `RunningAudioApp`; resolution uses live map + expected PID match (main or helper PIDs), rejecting reused object IDs; removed per-candidate HAL liveness queries and fallback uses live map; PID-reuse tests added.
 - [ ] **F12 + F19 — Hardware listener planner identity + install retry** (P1/P2, S — one pass)
   - Include full target identity (device UID) in planner diff or listener identity so object-ID reuse forces teardown/re-registration; only commit key as active on successful `AudioObjectAddPropertyListenerBlock`, or track desired vs installed and retry; tests for same objectID/new UID and simulated install failure.
 - [ ] **F18 — Device refresh empty/failure handling** (P2, S)
@@ -360,4 +360,5 @@ Update this log after each committed fix so work can resume after an interruptio
 | F5 sample-rate reconciliation | Done | `d92ea11` | Store applied sample rate on tap handles; restart taps when rate changes with unchanged UID/processes; observe nominal sample rate on active app/global tap targets with UID-aware planner; global tap restarts at new rate; tests added; 77 tests pass |
 | F3 persistence hardening | Done | `cf5e39e` | Versioned v2 envelopes + v1 migration preserved alongside originals; entry-by-entry decoding, validation/clamps/non-finite drops, custom Decodable defaults; corrupt/unsupported payload backup + diagnostics without payload; schema docs; 7 new persistence tests; 84 tests pass |
 | F8 input volume/mute sync | Done | `487374c` | Shared main→element-1 helpers, hardware input mute support with zero-volume fallback, muted-read volume preservation, input switch failure surfaced, input state persisted with legacy defaults; 4 new tests; 88 tests pass |
-| F9 ephemeral pid settings | Done | (this commit) | `pid.*` fallback keys excluded from persistence/load and pruned on process exit with meter cleanup; test covers save/load filtering and PID reuse; 89 tests pass |
+| F9 ephemeral pid settings | Done | `6549793` | `pid.*` fallback keys excluded from persistence/load and pruned on process exit with meter cleanup; test covers save/load filtering and PID reuse; 89 tests pass |
+| F10 live process map | Done | (this commit) | Fresh objectID→PID map + per-app process PID metadata; resolution rejects mismatched/reused IDs without per-candidate HAL queries; PID-reuse and equality tests; 90 tests pass |

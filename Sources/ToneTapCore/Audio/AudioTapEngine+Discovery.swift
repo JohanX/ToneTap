@@ -113,6 +113,11 @@ extension AudioTapEngine {
     public func refreshRunningApps() {
         let myPID = getpid()
         let allAudioProcesses = queryAudioProcessObjects()
+        var livePIDs: [AudioObjectID: pid_t] = [:]
+        for proc in allAudioProcesses where proc.objectID != AudioObjectID(kAudioObjectUnknown) && proc.pid > 0 {
+            livePIDs[proc.objectID] = proc.pid
+        }
+        liveAudioProcessPIDs = livePIDs
         if let ownProcess = allAudioProcesses.first(where: { $0.pid == myPID }) {
             ownProcessObjectID = ownProcess.objectID
         }
@@ -256,6 +261,12 @@ extension AudioTapEngine {
         processOwnerCache = nextProcessOwnerCache
         processOwnerCacheSignature = ownerCacheSignature
 
+        var pidsByOwner: [String: [AudioObjectID: pid_t]] = [:]
+        for proc in audioProcesses where proc.objectID != AudioObjectID(kAudioObjectUnknown) && proc.pid > 0 {
+            guard let owner = ownerByObjectID[proc.objectID] else { continue }
+            pidsByOwner[owner, default: [:]][proc.objectID] = proc.pid
+        }
+
         let groups = ProcessAttribution.group(processes: discovered) { proc in
             ownerByObjectID[proc.objectID]
         }
@@ -263,6 +274,7 @@ extension AudioTapEngine {
         for (owner, group) in groups {
             if var existing = byBundle[owner] {
                 existing.processObjectIDs = group.processObjectIDs
+                existing.processObjectPIDs = pidsByOwner[owner] ?? [:]
                 existing.isPlayingAudio = group.isPlaying
                 byBundle[owner] = existing
             } else if let meta = fallbackOwnerMetadata[owner] {
@@ -272,6 +284,7 @@ extension AudioTapEngine {
                     displayName: meta.displayName,
                     icon: meta.icon,
                     processObjectIDs: group.processObjectIDs,
+                    processObjectPIDs: pidsByOwner[owner] ?? [:],
                     isPlayingAudio: group.isPlaying
                 )
             }
@@ -287,6 +300,8 @@ extension AudioTapEngine {
             if let objectID = translatePIDToProcessObject(app.processIdentifier),
                objectID != AudioObjectID(kAudioObjectUnknown) {
                 existing.processObjectIDs = [objectID]
+                existing.processObjectPIDs = [objectID: app.processIdentifier]
+                liveAudioProcessPIDs[objectID] = app.processIdentifier
                 byBundle[bundleID] = existing
             }
         }
@@ -563,21 +578,6 @@ extension AudioTapEngine {
             return nil
         }
         return processObjectID
-    }
-
-    func isProcessObjectAlive(_ objectID: AudioObjectID) -> Bool {
-        guard objectID != AudioObjectID(kAudioObjectUnknown) else { return false }
-        var pid: pid_t = 0
-        var size = UInt32(MemoryLayout<pid_t>.size)
-        var address = AudioObjectPropertyAddress(
-            mSelector: kAudioProcessPropertyPID,
-            mScope: kAudioObjectPropertyScopeGlobal,
-            mElement: kAudioObjectPropertyElementMain
-        )
-        guard AudioObjectGetPropertyData(objectID, &address, 0, nil, &size, &pid) == noErr else {
-            return false
-        }
-        return pid > 0
     }
 
     func getDefaultDeviceID(selector: AudioObjectPropertySelector) -> AudioObjectID {

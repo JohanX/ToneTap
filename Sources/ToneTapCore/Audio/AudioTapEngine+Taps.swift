@@ -13,13 +13,14 @@ extension AudioTapEngine {
     func resolvedProcessObjectIDs(for app: RunningAudioApp) -> [AudioObjectID] {
         ProcessObjectResolution.resolve(
             candidateIDs: app.processObjectIDs,
-            isAlive: { [weak self] objectID in
-                self?.isProcessObjectAlive(objectID) ?? false
-            },
-            fallback: { [weak self] in
-                self?.translatePIDToProcessObject(app.pid)
-            }
-        )
+            livePIDs: liveAudioProcessPIDs,
+            expectedProcessPIDs: app.processObjectPIDs,
+            expectedAppPID: app.pid
+        ) { [weak self] in
+            // Use the fresh live map captured by the last discovery pass; do
+            // not issue a HAL query per candidate during polling.
+            self?.liveAudioProcessPIDs.first(where: { $0.value == app.pid })?.key
+        }
     }
 
     func outputDevice(for UID: String) -> OutputAudioDevice? {

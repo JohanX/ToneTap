@@ -65,6 +65,7 @@ public final class AudioTapEngine: ObservableObject {
     public let meterLevels = MeterLevelsModel()
 
     var activeTaps: [String: ActiveTapHandle] = [:]
+    var liveAudioProcessPIDs: [AudioObjectID: pid_t] = [:]
     var globalTapHandle: ActiveTapHandle?
     var globalTapExcludedProcessIDs: Set<AudioObjectID> = []
     var ownProcessObjectID: AudioObjectID?

@@ -53,6 +53,46 @@ public enum ProcessObjectResolution {
 
         return result.sorted()
     }
+
+    /// Resolves process objects using one fresh discovery map (`objectID → pid`)
+    /// instead of issuing a HAL query per candidate. A candidate is accepted only
+    /// when it is live and its current PID matches the PID recorded for that
+    /// object (or the app's main PID when no per-object PID was recorded), so a
+    /// CoreAudio object ID reused by another process is rejected.
+    public static func resolve(
+        candidateIDs: [AudioObjectID],
+        livePIDs: [AudioObjectID: pid_t],
+        expectedProcessPIDs: [AudioObjectID: pid_t],
+        expectedAppPID: pid_t,
+        fallback: () -> AudioObjectID?
+    ) -> [AudioObjectID] {
+        let unknown = AudioObjectID(kAudioObjectUnknown)
+        var seen = Set<AudioObjectID>()
+        var result: [AudioObjectID] = []
+
+        func matchesExpectedProcess(_ id: AudioObjectID) -> Bool {
+            guard id != unknown, let livePID = livePIDs[id], livePID > 0 else { return false }
+            let expectedPID = expectedProcessPIDs[id] ?? expectedAppPID
+            return livePID == expectedPID
+        }
+
+        for id in candidateIDs where id != unknown && !seen.contains(id) {
+            seen.insert(id)
+            if matchesExpectedProcess(id) {
+                result.append(id)
+            }
+        }
+
+        if result.isEmpty,
+           let fallbackID = fallback(),
+           fallbackID != unknown,
+           !seen.contains(fallbackID),
+           matchesExpectedProcess(fallbackID) {
+            result.append(fallbackID)
+        }
+
+        return result.sorted()
+    }
 }
 
 /// Groups discovered audio process objects under one owning application. Each
