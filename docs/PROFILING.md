@@ -87,8 +87,10 @@ improvement for optimizations that are accepted. At 48 kHz a 512-frame block is
 - Cached the two menu-bar symbol images and title font; removed redundant
   `receive(on: DispatchQueue.main)` on the `@MainActor` engine pipeline; status
   item updates now compare a `StatusItemPresentation` (symbol/title/muted/
-  rounded percent) and skip unchanged updates. Formatting/dedupe tested;
-  menu-bar CPU capture is part of the manual UI validation.
+  rounded percent) and skip unchanged updates. Follow-up `df192c1` passes the
+  emitted volume/muted values directly because synchronous `@Published` sinks
+  read pre-write state. Formatting/dedupe tested; menu-bar CPU capture is part
+  of the manual UI validation.
 
 ### F17 — Real-time callback hot path
 

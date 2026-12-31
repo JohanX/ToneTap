@@ -31,7 +31,7 @@ behavior; full pre-fix evidence is in [`docs/REVIEW_REPORT.md`](REVIEW_REPORT.md
 | F17 | Confirmed perf | `EQProcessor.process/configure` | Flat setup/delay/scratch tables, memset skipped when fully written, maxmgv skip + vectorized limiter; modest measured gains recorded |
 | F18 | Confirmed robustness | `DeviceRefreshPolicy`, `AudioTapEngine.refreshDevices` | Empty/zero-size query reconciles empty state; query failure logs/surfaces and clears stale devices/observers |
 | F19 | Confirmed robustness | `HardwareOutputObservationPlanner.markInstalled/markRemoved` | Only successful listener installs active; failed add/remove remains pending and retries |
-| F20 | Confirmed perf | `StatusItemPresentation`, `ToneTapAppDelegate.updateStatusItem` | Cached symbol images/font, redundant `receive(on:)` removed, updates deduplicated |
+| F20 | Confirmed perf | `StatusItemPresentation`, `ToneTapAppDelegate.updateStatusItem` | Cached symbol images/font, redundant `receive(on:)` removed, updates deduplicated; follow-up `df192c1` uses emitted volume/muted values so the display stays in sync with hardware changes |
 | F21 | Confirmed perf | `ToneTapAppDelegate.ensureVolumeHUDController` | HUD created lazily on first media key/software-volume activation |
 | F22 | Confirmed perf | `PersistenceSnapshotTracker`, `DebouncedPersister` | Dirty-domain encoding/writes; immediate saves cancel debounce (no double write); flush only pending |
 | F23 | Confirmed perf | `ProcessOwnerCacheSignature`, `refreshRunningApps` | Structured signature replaces interpolated strings; bundle-ID fast path; precomputed sort flags |
@@ -66,6 +66,10 @@ behavior; full pre-fix evidence is in [`docs/REVIEW_REPORT.md`](REVIEW_REPORT.md
 - **UI/perf:** HUD AX hardening, anchor cache/visible skip, lazy HUD creation,
   batched media-key HUD updates, per-row meter observables, Equatable EQ curve
   graph, status item image/title caching/dedupe, media-key mute-repeat handling.
+- **Post-remediation follow-ups:** stable local development signing
+  (`Scripts/setup-dev-signing.sh`, `build-app.sh`) keeps TCC grants across
+  rebuilds; status item update fix (`df192c1`) uses emitted Combine values;
+  GitHub releases `v1.1.0` and `v1.1.1` published from main.
 - **Tooling/docs:** hardened runtime signing, toolchain-aware test script,
   profiling harness/report, persistence schema, audio format inventory,
   lifecycle manual matrix, media-key lifetime audit, release signing/notarization

@@ -117,7 +117,7 @@ Priority key: **P0** = fix first (correctness / user-visible), **P1** = importan
 - [ ] **20. Reduce status-item update churn** — `P6` (verified)
   - Where: `Sources/ToneTap/App/ToneTapAppDelegate.swift:122-128, 231-242`
   - Problem: Rebuilds SF Symbol image/config and attributed title on every volume/mute emission, even when the displayed percentage/symbol is unchanged; redundant main-queue hop.
-  - Fix: Cache the two symbol images; drop redundant `receive(on:)`; deduplicate on `(muted, rounded percent)` before updating.
+  - Fix: Cache the two symbol images; drop redundant `receive(on:)`; deduplicate on `(muted, rounded percent)` before updating. Follow-up `df192c1`: use emitted Combine volume/muted values directly (reading `@Published` inside the synchronous sink saw the previous value and left the display one step behind).
 
 - [ ] **21. Create HUD panel lazily** — `P7` (verified)
   - Where: `Sources/ToneTap/App/ToneTapAppDelegate.swift:200-202`, `VolumeHUDController.swift:29-85`

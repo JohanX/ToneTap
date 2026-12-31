@@ -2,7 +2,7 @@
 
 **Sources merged:**
 1. `docs/REVIEW_REPORT.md` — internal 4-agent review (performance, security, edge cases, explorer), 37 raw findings → 29 unique items `F1`–`F29`.
-2. `docs/ToneTap_DeepSeek_Review_and_Improvement_Plan.md` — external ChatGPT review, 9 workstreams (§2–§10) + process guidance (§11–§13).
+2. External ChatGPT review — 9 workstreams (§2–§10) + process guidance (§11–§13); fully merged into this plan and removed from the repo after completion.
 
 **Reconciliation baseline:** current checkout at commit `42861c1` (only the review docs are untracked). Re-verify each item against HEAD before changing code.
 **Result:** 29 existing unique items + 5 new items (`U1`–`U5`) = **34 unified backlog items**. No existing finding was invalidated; the external report adds depth in DSP layout validation, filter failure handling, lifecycle validation, input-event lifetime, and measurement discipline.
@@ -166,7 +166,7 @@ Priority counts: **P0 = 2**, **P1 = 13**, **P2 = 13**, **P3 = 6**.
 - [x] **F17 — Real-time callback hot path** (P2, M/L) — **DONE**
   - Flat preallocated setup/delay tables + scratch buffers; redundant `memset` skipped on fully written common paths; `vDSP_maxmgv` peak skips limiter loop below threshold; over-threshold chunks vectorized (`vvtanhf` + sign restore); chunk-parity test; measured bypass 1.52→0.89 µs, 10-band 56.0→54.4 µs, overdrive 57.5→56.3 µs (`docs/PROFILING.md`); Instruments callback/missed-cycle validation remains manual.
 - [x] **F20 — Status item dedupe/caching** (P2, S) — **DONE**
-  - Cached menu-bar symbol images/font; removed redundant `receive(on:)` on main-actor publisher; deduplicated updates via `StatusItemPresentation` (muted/rounded percent derived symbol+title; non-finite safe); test added; manual menu-bar CPU capture pending.
+  - Cached menu-bar symbol images/font; removed redundant `receive(on:)` on main-actor publisher; deduplicated updates via `StatusItemPresentation` (muted/rounded percent derived symbol+title; non-finite safe); follow-up `df192c1` passes emitted volume/muted values into the update because synchronous `@Published` sinks observe pre-write values; tests updated; manual menu-bar CPU capture pending.
 - [x] **F21 — Lazy HUD creation** (P2, S) — **DONE**
   - `VolumeHUDController` created via `ensureVolumeHUDController()` only on first media-key action or software-volume activation; removed launch-time HUD creation; app build verified; manual idle-memory capture pending.
 - [x] **F22 — Persistence write efficiency** (P2, M) — **DONE**
@@ -334,7 +334,7 @@ Merge into the existing `F3` spec:
 ## 7. Traceability Index
 
 - Full evidence/remediation for `F1`–`F29`: `docs/REVIEW_REPORT.md` §3 (and checkbox list in `docs/REVIEW_TODO.md`).
-- Original external review text: `docs/ToneTap_DeepSeek_Review_and_Improvement_Plan.md`.
+- Original external review text: removed after incorporating all workstreams into this plan (external section references remain in §2).
 - Raw-ID dedupe map for internal report (`E/P/S/R` → `F#`): `docs/REVIEW_REPORT.md` §7.
 - External-to-unified mapping: this file §2.
 
@@ -380,4 +380,6 @@ Update this log after each committed fix so work can resume after an interruptio
 | F27 custom preset IDs | Done | `930e2a8` | UUID-based `CustomPresetID` with collision suffix, engine save uses it, legacy IDs preserved; tests; 106 tests pass |
 | F28 toolchain-aware test script | Done | `7d30c1f` | CLT flags only when xcode-select is CLT; verified Xcode-stub path emits plain `test`; real CLT suite 106 tests pass |
 | F4 release hardening docs | Done | `fb3d557` | Developer ID signing/notarization/stapling workflow, entitlements audit, reproducible steps, credential hygiene doc; README link; secret grep clean |
-| F29 test coverage & README | Done | (this commit) | DSP/HPF signal matrix (band boost/cut, isolation, standalone HPF, flat, bypass+Magic Boost parity, silence, extreme settings across sample rates); README coverage updated; 113 tests / 16 suites pass |
+| F29 test coverage & README | Done | `925bd49` | DSP/HPF signal matrix (band boost/cut, isolation, standalone HPF, flat, bypass+Magic Boost parity, silence, extreme settings across sample rates); README coverage updated; 113 tests / 16 suites pass |
+| Stable local dev signing | Done | `098b909` | Added `Scripts/setup-dev-signing.sh` + automatic stable `ToneTap Local Dev` signing in `build-app.sh` so TCC grants survive rebuilds (ad-hoc fallback retained) |
+| Release v1.1.0 / v1.1.1 | Done | `51d429c` / `d486955` | GitHub releases published with fixes; v1.1.1 fixes status item one-step-behind volume display (`df192c1`); 113 tests / 16 suites pass |

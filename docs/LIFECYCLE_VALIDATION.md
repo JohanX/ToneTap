@@ -70,7 +70,7 @@ scenarios below are intentionally marked **Pending manual macOS validation**.
 
 ## Automated verification (headless)
 
-- `./Scripts/test.sh` — 103 tests / 14 suites pass after U3.
+- `./Scripts/test.sh` — 113 tests / 16 suites pass after U3 and final follow-ups.
 - Staged teardown and failure ordering: `CoreAudioLifecycleTests`.
 - Device removal/default/sample-rate/PID-reuse/owner-cache policies:
   `DeviceRefreshPolicyTests`, `ReconciliationTests`, `AudioEnginePolicyTests`.

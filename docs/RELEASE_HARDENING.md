@@ -101,5 +101,7 @@ Notes:
   macOS code signing timestamps and Swift build artifacts are not promised to be
   bit-for-bit identical. Re-run `codesign --verify --deep --strict`,
   `stapler validate`, and `spctl --assess` on the final archive.
-- The local ad-hoc `./build-app.sh` path remains unchanged for development and
-  testing.
+- Local development uses the stable `ToneTap Local Dev` identity when created
+  via `./Scripts/setup-dev-signing.sh`; ad-hoc remains the fallback (and can be
+  forced with `TONETAP_SIGN_IDENTITY=- ./build-app.sh`) for public release
+  artifacts until a Developer ID certificate is available.
