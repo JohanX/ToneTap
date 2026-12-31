@@ -15,8 +15,12 @@ cp ".build/release/ToneTap" "$APP_DIR/Contents/MacOS/ToneTap"
 cp "Packaging/Info.plist" "$APP_DIR/Contents/Info.plist"
 chmod +x "$APP_DIR/Contents/MacOS/ToneTap"
 
-echo "Ad-hoc signing $APP_DIR..."
-codesign --force --sign - --timestamp=none "$APP_DIR"
+echo "Ad-hoc signing $APP_DIR with hardened runtime..."
+# ToneTap holds System Audio Recording and Accessibility permissions; enabling
+# the hardened runtime prevents DYLD_INSERT_LIBRARIES injection from inheriting
+# those grants. Do not add disable-library-validation unless a real dependency
+# requires it.
+codesign --force --options runtime --sign - --timestamp=none "$APP_DIR"
 codesign --verify --deep --strict "$APP_DIR"
 
 echo "Done! Launch with: open $APP_DIR"

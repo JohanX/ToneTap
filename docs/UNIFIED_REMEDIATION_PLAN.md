@@ -114,7 +114,7 @@ Priority counts: **P0 = 2**, **P1 = 13**, **P2 = 13**, **P3 = 6**.
   - Tests/manual: hold volume key — HUD stays smooth; no AX IPC storm (profile in `U5`).
 - [x] **F14 — HUD hardening** (P1, S — same file as F2, do together) — **DONE**
   - Replace `as! AXUIElement`/`as! AXValue` with guarded casts; optional Control Center path verification; eliminate `NSScreen.screens[0]` force-index; keep private glass styling optional/graceful.
-- [ ] **F4 — Hardened runtime signing** (P1, S)
+- [x] **F4 — Hardened runtime signing** (P1, S) — **DONE**
   - `build-app.sh`: `codesign --force --options runtime --sign - --timestamp=none "$APP_DIR"`. Do not add `disable-library-validation`. Verify with `codesign -dv --verbose=4`. Release-distribution/notarization documentation tracked in Phase 4.
 - [ ] **F13 — Engine-level overdrive clamp** (P1, S)
   - When `overdriveEnabled == false`, clamp `volume` to `2.0` and report as gain change (not metadata-only); apply on load too. Test via engine/updateSettings path.
@@ -349,4 +349,5 @@ Update this log after each committed fix so work can resume after an interruptio
 | Phase 0 baseline | Done | — | 64 tests passing on `42861c1`; docs committed in `c50492e` |
 | F1 hardware normalization | Done | `85d1281` | Neutralize hardware once tap active; tests added; 66 tests pass |
 | F14 HUD hardening | Done | `0a37644` | CF type-ID checks replace force-casts; safe screen fallback; Control Center path verification; 66 tests pass |
-| F2 HUD anchor caching/coalescing | Done | (this commit) | Per-display AX anchor cache + visible-HUD reposition skip + notification invalidation; media-key actions batched per drain; 66 tests pass |
+| F2 HUD anchor caching/coalescing | Done | `36db605` | Per-display AX anchor cache + visible-HUD reposition skip + notification invalidation; media-key actions batched per drain; 66 tests pass |
+| F4 hardened runtime | Done | (this commit) | `codesign --options runtime`; verified `flags=0x10002(adhoc,runtime)`; release docs tracked in Phase 4 |
