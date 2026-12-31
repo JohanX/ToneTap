@@ -32,6 +32,7 @@ extension AudioTapEngine {
         var current = settings(for: bundleID)
         let previous = current
         mutate(&current)
+        current.enforceVolumeRange()
         guard current != previous else { return }
 
         appSettings[bundleID] = current
@@ -84,8 +85,8 @@ extension AudioTapEngine {
 
     public func updateVolume(for app: RunningAudioApp, gain: Float) {
         updateSettings(for: app.bundleID) { s in
-            let maxGain: Float = s.overdriveEnabled ? 4.0 : 2.0
-            s.volume = max(0.0, min(maxGain, gain))
+            s.volume = gain
+            s.enforceVolumeRange()
             if s.volume > 0 && s.muted { s.muted = false }
         }
     }

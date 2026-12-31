@@ -29,6 +29,22 @@ public struct AppAudioSettings: Codable, Equatable, Sendable {
         pinned: false
     )
 
+    public static func maximumVolume(overdriveEnabled: Bool) -> Float {
+        overdriveEnabled ? 4.0 : 2.0
+    }
+
+    /// Enforces the gain ceiling implied by `overdriveEnabled` (2× normally,
+    /// 4× with overdrive). Engine-level mutations and persisted loads both use
+    /// this so the limit cannot be bypassed outside the UI slider.
+    public mutating func enforceVolumeRange() {
+        let maxGain = Self.maximumVolume(overdriveEnabled: overdriveEnabled)
+        guard volume.isFinite else {
+            volume = 1.0
+            return
+        }
+        volume = max(0, min(maxGain, volume))
+    }
+
     public var isUnityPassThrough: Bool {
         let eqFlat = !eqEnabled || (
             abs(preampDB) < 0.05 &&

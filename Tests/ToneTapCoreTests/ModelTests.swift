@@ -63,6 +63,38 @@ struct ModelTests {
         #expect(!settings.isUnityPassThrough)
     }
 
+    @Test("Overdrive ceiling clamps volume at engine boundaries")
+    func overdriveCeiling() {
+        var settings = AppAudioSettings.standard
+        settings.volume = 3.5
+        settings.enforceVolumeRange()
+        #expect(settings.volume == 2.0)
+
+        settings.overdriveEnabled = true
+        settings.volume = 3.5
+        settings.enforceVolumeRange()
+        #expect(settings.volume == 3.5)
+
+        settings.volume = 9.0
+        settings.enforceVolumeRange()
+        #expect(settings.volume == 4.0)
+
+        settings.volume = -1.0
+        settings.enforceVolumeRange()
+        #expect(settings.volume == 0.0)
+
+        // Disabling overdrive after boosting must re-clamp.
+        settings.volume = 3.0
+        settings.overdriveEnabled = false
+        settings.enforceVolumeRange()
+        #expect(settings.volume == 2.0)
+
+        // Non-finite persisted values fall back safely instead of trapping.
+        settings.volume = .nan
+        settings.enforceVolumeRange()
+        #expect(settings.volume == 1.0)
+    }
+
     @Test("AppAudioSettings round-trips through JSON")
     func settingsCodableRoundTrip() throws {
         var settings = AppAudioSettings.standard

@@ -45,7 +45,12 @@ extension AudioTapEngine {
     func loadPersistedState() {
         if let data = defaults.data(forKey: settingsKey),
            let decoded = try? JSONDecoder().decode([String: AppAudioSettings].self, from: data) {
-            appSettings = decoded
+            var sanitized = decoded
+            for (bundleID, var settings) in sanitized {
+                settings.enforceVolumeRange()
+                sanitized[bundleID] = settings
+            }
+            appSettings = sanitized
         }
         if let data = defaults.data(forKey: customPresetsKey),
            let decoded = try? JSONDecoder().decode([EQPreset].self, from: data) {
