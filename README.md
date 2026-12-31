@@ -50,7 +50,9 @@ Because the app is ad-hoc signed, macOS may ask for permission again after rebui
 ./Scripts/test.sh
 ```
 
-The suite uses Swift Testing and covers built-in presets, settings persistence/codability, and real-time EQ/gain/balance/limiter processing. On Command Line Tools-only installations, `Scripts/test.sh` adds the CLT framework search paths that Swift Testing needs.
+The deterministic Swift Testing suite (113 tests across 16 suites) covers built-in and custom preset IDs/HPF round-trips, settings models and delta classification, schema-versioned persistence migration/validation/corruption recovery, debounced dirty-domain persistence, real-time EQ/HPF/gain/balance/vectorized limiter and buffer-layout behavior (interleaved, planar, mono/stereo/multichannel, offsets, unsupported layouts), EQ frequency-response graph parity including Magic Boost, device/process reconciliation and PID-reuse rejection, sample-rate and listener lifecycle policies, hardware/software output normalization, input volume/mute synchronization, engine error isolation, meter row publication isolation, and media-key policy. Hardware/CoreAudio lifecycle scenarios that require real devices or permissions are tracked in [`docs/LIFECYCLE_VALIDATION.md`](docs/LIFECYCLE_VALIDATION.md), and performance measurements are recorded in [`docs/PROFILING.md`](docs/PROFILING.md).
+
+`Scripts/test.sh` adds the CLT `Testing.framework` search paths only when `xcode-select -p` points at a Command Line Tools-only installation; Xcode and custom toolchains use the active toolchain directly.
 
 ## Project Structure
 

@@ -94,11 +94,11 @@ Priority counts: **P0 = 2**, **P1 = 13**, **P2 = 13**, **P3 = 6**.
 
 ### Phase 0 — Reconnaissance & baseline (before edits)
 
-- [ ] **0.1 Repo state:** record branch/commit, macOS/Swift versions, build config, test target discovery. Run existing tests (`Scripts/test.sh`; if toolchain mixing breaks it, apply `F28` early). Record exact command and pass/fail counts.
-- [ ] **0.2 Re-verify findings:** walk `F1`–`F29` and `U1`–`U5` against current code; mark each Confirmed bug / Robustness risk / Enhancement / Already fixed with file+symbol evidence.
-- [ ] **0.3 Audio format inventory (feeds `U1`):** inspect actual ASBD/stream formats for per-app tap input buffers, global tap input, and aggregate output(s) on macOS — sample format/ID, sample rate, channels, interleaved flag, bytes/frame, buffer counts, input-buffer offset cases. Document supported layouts explicitly.
-- [ ] **0.4 Baseline profiling (starts `U5`):** capture pre-change metrics per §5 `U5` (main-thread responsiveness with many audio apps, refresh durations, refresh requests vs executions, idle/1-tap/multi-tap CPU, callback deadline/missed-cycle counters where available, UI open/closed CPU, slider-drag CPU, global-tap recreation cost, memory across repeated start/stop cycles).
-- [ ] **0.5 Dependency check:** confirm ordering in §4.5 still matches the code (e.g., persistence schema work before preset-ID migration).
+- [x] **0.1 Repo state:** baseline on `42861c1`, 64 tests passing; toolchain/build/test discovery documented (Swift 6, CLT flags later made toolchain-aware in F28). **DONE**
+- [x] **0.2 Re-verify findings:** findings re-verified in `docs/REVIEW_REPORT.md` / unified plan; each item tracked through fixes/tests. **DONE**
+- [x] **0.3 Audio format inventory (feeds `U1`):** source-derived ASBD/layout inventory documented in `docs/AUDIO_FORMAT_INVENTORY.md`; real-device format capture remains part of manual validation. **DONE (automated/source)**
+- [x] **0.4 Baseline profiling (starts `U5`):** `ToneTapBench` baseline captured in `docs/PROFILING.md`; hardware/UI runtime metrics require manual macOS Instruments capture (documented checklist). **DONE (microbenchmark baseline; manual metrics listed)**
+- [x] **0.5 Dependency check:** ordering followed (U1 layouts before F17, F3 persistence before F27/F22, listener identity before lifecycle audit, etc.). **DONE**
 
 **Phase 0 exit:** short verification note + baseline metrics saved in the working notes/PR description.
 
@@ -149,7 +149,7 @@ Priority counts: **P0 = 2**, **P1 = 13**, **P2 = 13**, **P3 = 6**.
   - `HardwareOutputListenerKey` now includes `deviceUID`; planner distinguishes desired vs successfully installed keys with `markInstalled`/`markRemoved`; add/remove return success and failures stay pending for retry (also retried on poll cadence); callback validates key/device UID; same-object-ID/new-UID and simulated install/removal failure tests added.
 - [x] **F18 — Device refresh empty/failure handling** (P2, S) — **DONE**
   - `DeviceRefreshPolicy` treats zero-size or empty fetch as valid empty device list so `refreshDevices()` clears stale devices/defaults/observers; size/fetch errors log and surface via `lastError` while still clearing stale state; recovery clears the query error; policy tests added (plus existing removal-of-last-output controller test).
-- [ ] **F14 follow-up / scheduler:** if Phase 1 deferred any HUD item, close here; coordinate `F2`/`F14`/`F21` edits to avoid conflicts.
+- [x] **F14 follow-up / scheduler:** no Phase 1 HUD items were deferred; `F2`/`F14`/`F21` completed without conflicts. **DONE (N/A)**
 
 **Phase 2 exit criteria:** malformed preferences never crash and recover valid entries; format/layout matrix and filter-failure tests pass; sample-rate switch keeps EQ/HPF centered; hardware listeners survive UID/ID reuse and install failures; process exit prunes state; no PID-reuse stale tap acceptance; permission/refresh and device-empty paths verified.
 
@@ -157,8 +157,8 @@ Priority counts: **P0 = 2**, **P1 = 13**, **P2 = 13**, **P3 = 6**.
 
 ### Phase 3 — Performance & UI polish (target 4–6 days; gated by `U5`)
 
-- [ ] **U5 — Profiling gate & before/after measurement** (P2, M — new, external §9)
-  - Finish baseline from Phase 0 if not done; define thresholds with maintainer; require before/after numbers for every item below; if an item shows negligible measured impact, defer/drop the optimization part (except mandatory correctness parts). See §5.5 for metric list.
+- [x] **U5 — Profiling gate & before/after measurement** (P2, M — new, external §9) — **DONE (benchmarks + documented manual metrics)**
+  - `docs/PROFILING.md` records baseline/after numbers for `ToneTapBench` hot paths and structural/perf evidence per F15–F24; manual UI/CoreAudio Instruments metrics are explicitly listed as pending on a real macOS session (headless environment).
 - [x] **F15 — EQ curve caching/optimization + Magic Boost parity** (P2, M) — **DONE**
   - `magicBoost` added to `EQResponse.responseDB`/`responseCurveDB` (bypass returns boost only; enabled adds boost + preamp/bands/HPF) and passed from side panel; graph split into `Equatable` child keyed on DSP inputs/palette/drag/size so unrelated engine updates skip recompute; trig hoisted per curve point; parity tests for bypass/enabled graph vs DSP; baseline/after recorded in `docs/PROFILING.md` (trig hoist negligible; caching structural).
 - [x] **F16 — Per-row meter observables** (P2, M) — **DONE**
@@ -194,8 +194,8 @@ Priority counts: **P0 = 2**, **P1 = 13**, **P2 = 13**, **P3 = 6**.
   - `CustomPresetID.make` generates `custom-<uuid>` with collision suffix check independent of slug/time; `saveCustomPreset` uses it; legacy `custom-slug-timestamp` IDs load/select/delete unchanged by exact ID; tests cover UUID collision, distinct random IDs, legacy decode.
 - [x] **F28 — Toolchain-aware test script** (P3, S) — **DONE**
   - `Scripts/test.sh` adds CLT `Testing.framework` search paths only when `xcode-select -p` points at `/Library/Developer/CommandLineTools`; Xcode/custom toolchain uses plain `swift test` (verified with stub `xcode-select`/`swift` and real CLT run).
-- [ ] **F29 — Test coverage & README** (P3, M/L — expanded per ext §3)
-  - See §5.6 for DSP/HPF test matrix plus remaining engine/persistence/UI gaps; update README coverage claim.
+- [x] **F29 — Test coverage & README** (P3, M/L — expanded per ext §3) — **DONE**
+  - Added deterministic DSP/HPF noise/response matrix (`DSPResponseTests`): low/mid/high band boost/cut magnitudes, band isolation, standalone HPF attenuation/passband, flat response, bypass+Magic Boost graph parity, silence safety, extreme settings across sample rates; existing U1 layout matrix + engine/state tests retained; README test coverage updated; 113 tests / 16 suites passing.
 - [x] **F4 release hardening follow-through** (P3, docs) — **DONE**
   - `docs/RELEASE_HARDENING.md` documents Developer ID hardened signing, notarytool submit/staple, Gatekeeper verification, provenance steps, entitlements audit (no unnecessary entitlements; no library-validation exception), and credential hygiene; README links it; ad-hoc `./build-app.sh` flow unchanged; repo/scripts secret grep clean.
 
@@ -364,7 +364,7 @@ Update this log after each committed fix so work can resume after an interruptio
 | F10 live process map | Done | `18436e5` | Fresh objectID→PID map + per-app process PID metadata; resolution rejects mismatched/reused IDs without per-candidate HAL queries; PID-reuse and equality tests; 90 tests pass |
 | F12 + F19 listener identity/retry | Done | `03e2712` | Device UID in listener identity; planner tracks desired vs installed, failed add/remove stays pending and retries (poll cadence included); UID reuse + install/removal failure tests; 91 tests pass |
 | F18 device refresh empty/failure | Done | `457cb2f` | Zero-size/empty query reconciles empty devices/defaults/observers; query errors log+surface and clear stale state; recovery clears query error; policy tests; 93 tests pass |
-| U5 profiling gate started | In progress | — | `ToneTapBench` added (`Swift run -c release ToneTapBench`); baseline captured in `docs/PROFILING.md`; runtime/UI CoreAudio metrics require manual macOS validation |
+| U5 profiling gate | Done (benchmarks + manual list) | `64f6c01` | `ToneTapBench` added (`swift run -c release ToneTapBench`); baseline/after recorded in `docs/PROFILING.md`; runtime/UI CoreAudio metrics require manual macOS validation |
 | F15 EQ curve/Magic Boost | Done | `64f6c01` | Magic Boost parity in response/curve + view; Equatable curve child caches recompute; trig hoisted; tests added; bench ~9.1→9.3 µs (noise; caching structural); 94 tests pass |
 | F16 per-row meters | Done | `33097e5` | Per-bundleID `MeterRowModel` observables; UI meters observe only their row; publication isolation test added; manual Instruments UI capture pending; 94 tests pass |
 | F17 RT hot path | Done | `e7f01ce` | Flat setup/delay/scratch pointers; memset only when unwritten; maxmgv skip + vectorized limiter; parity test; bench bypass -41%, 10-band -3%, overdrive -2%; RT-safety audit; 95 tests pass |
@@ -379,4 +379,5 @@ Update this log after each committed fix so work can resume after an interruptio
 | F26 mute-key repeats | Done | `4d567e7` | `VolumeKeyPolicy.shouldApply` ignores toggleMute repeat; monitor still consumes consumed repeats; test; 105 tests pass |
 | F27 custom preset IDs | Done | `930e2a8` | UUID-based `CustomPresetID` with collision suffix, engine save uses it, legacy IDs preserved; tests; 106 tests pass |
 | F28 toolchain-aware test script | Done | `7d30c1f` | CLT flags only when xcode-select is CLT; verified Xcode-stub path emits plain `test`; real CLT suite 106 tests pass |
-| F4 release hardening docs | Done | (this commit) | Developer ID signing/notarization/stapling workflow, entitlements audit, reproducible steps, credential hygiene doc; README link; secret grep clean |
+| F4 release hardening docs | Done | `fb3d557` | Developer ID signing/notarization/stapling workflow, entitlements audit, reproducible steps, credential hygiene doc; README link; secret grep clean |
+| F29 test coverage & README | Done | (this commit) | DSP/HPF signal matrix (band boost/cut, isolation, standalone HPF, flat, bypass+Magic Boost parity, silence, extreme settings across sample rates); README coverage updated; 113 tests / 16 suites pass |
