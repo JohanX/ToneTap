@@ -20,15 +20,36 @@ extension AudioTapEngine {
         )
 
         var dataSize: UInt32 = 0
-        guard AudioObjectGetPropertyDataSize(systemObj, &devicesAddr, 0, nil, &dataSize) == noErr,
-              dataSize > 0 else {
-            return
+        let sizeStatus = AudioObjectGetPropertyDataSize(systemObj, &devicesAddr, 0, nil, &dataSize)
+        var deviceIDs: [AudioObjectID] = []
+        var deviceQueryError: String?
+        switch DeviceRefreshPolicy.sizeOutcome(status: sizeStatus, dataSize: dataSize) {
+        case .failed(let status):
+            deviceQueryError = "Failed to query audio devices (OSStatus \(status))."
+        case .empty:
+            deviceIDs = []
+        case .fetch(let count):
+            var list = [AudioObjectID](repeating: 0, count: count)
+            var fetchDataSize = dataSize
+            let fetchStatus = AudioObjectGetPropertyData(systemObj, &devicesAddr, 0, nil, &fetchDataSize, &list)
+            switch DeviceRefreshPolicy.fetchOutcome(status: fetchStatus, deviceIDs: list) {
+            case .devices(let fetched):
+                deviceIDs = fetched
+            case .empty:
+                deviceIDs = []
+            case .failed(let status):
+                deviceQueryError = "Failed to query audio devices (OSStatus \(status))."
+            }
         }
-
-        let count = Int(dataSize) / MemoryLayout<AudioObjectID>.stride
-        var deviceIDs = [AudioObjectID](repeating: 0, count: count)
-        guard AudioObjectGetPropertyData(systemObj, &devicesAddr, 0, nil, &dataSize, &deviceIDs) == noErr else {
-            return
+        if let deviceQueryError {
+            logger.error("Device refresh query failed: \(deviceQueryError, privacy: .public); treating device list as empty")
+            deviceQueryErrorMessage = deviceQueryError
+            lastError = deviceQueryError
+        } else if let previousMessage = deviceQueryErrorMessage {
+            deviceQueryErrorMessage = nil
+            if lastError == previousMessage {
+                lastError = nil
+            }
         }
 
         let defaultOutID = getDefaultDeviceID(selector: kAudioHardwarePropertyDefaultOutputDevice)

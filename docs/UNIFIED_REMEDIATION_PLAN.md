@@ -147,8 +147,8 @@ Priority counts: **P0 = 2**, **P1 = 13**, **P2 = 13**, **P3 = 6**.
   - `refreshRunningApps` stores fresh `objectID → pid` map and per-app expected process PIDs on `RunningAudioApp`; resolution uses live map + expected PID match (main or helper PIDs), rejecting reused object IDs; removed per-candidate HAL liveness queries and fallback uses live map; PID-reuse tests added.
 - [x] **F12 + F19 — Hardware listener planner identity + install retry** (P1/P2, S — one pass) — **DONE**
   - `HardwareOutputListenerKey` now includes `deviceUID`; planner distinguishes desired vs successfully installed keys with `markInstalled`/`markRemoved`; add/remove return success and failures stay pending for retry (also retried on poll cadence); callback validates key/device UID; same-object-ID/new-UID and simulated install/removal failure tests added.
-- [ ] **F18 — Device refresh empty/failure handling** (P2, S)
-  - Treat `dataSize == 0` as empty list and reconcile; on query error log/surface and clear/reconcile stale state; test removal of last output device.
+- [x] **F18 — Device refresh empty/failure handling** (P2, S) — **DONE**
+  - `DeviceRefreshPolicy` treats zero-size or empty fetch as valid empty device list so `refreshDevices()` clears stale devices/defaults/observers; size/fetch errors log and surface via `lastError` while still clearing stale state; recovery clears the query error; policy tests added (plus existing removal-of-last-output controller test).
 - [ ] **F14 follow-up / scheduler:** if Phase 1 deferred any HUD item, close here; coordinate `F2`/`F14`/`F21` edits to avoid conflicts.
 
 **Phase 2 exit criteria:** malformed preferences never crash and recover valid entries; format/layout matrix and filter-failure tests pass; sample-rate switch keeps EQ/HPF centered; hardware listeners survive UID/ID reuse and install failures; process exit prunes state; no PID-reuse stale tap acceptance; permission/refresh and device-empty paths verified.
@@ -362,4 +362,5 @@ Update this log after each committed fix so work can resume after an interruptio
 | F8 input volume/mute sync | Done | `487374c` | Shared main→element-1 helpers, hardware input mute support with zero-volume fallback, muted-read volume preservation, input switch failure surfaced, input state persisted with legacy defaults; 4 new tests; 88 tests pass |
 | F9 ephemeral pid settings | Done | `6549793` | `pid.*` fallback keys excluded from persistence/load and pruned on process exit with meter cleanup; test covers save/load filtering and PID reuse; 89 tests pass |
 | F10 live process map | Done | `18436e5` | Fresh objectID→PID map + per-app process PID metadata; resolution rejects mismatched/reused IDs without per-candidate HAL queries; PID-reuse and equality tests; 90 tests pass |
-| F12 + F19 listener identity/retry | Done | (this commit) | Device UID in listener identity; planner tracks desired vs installed, failed add/remove stays pending and retries (poll cadence included); UID reuse + install/removal failure tests; 91 tests pass |
+| F12 + F19 listener identity/retry | Done | `03e2712` | Device UID in listener identity; planner tracks desired vs installed, failed add/remove stays pending and retries (poll cadence included); UID reuse + install/removal failure tests; 91 tests pass |
+| F18 device refresh empty/failure | Done | (this commit) | Zero-size/empty query reconciles empty devices/defaults/observers; query errors log+surface and clear stale state; recovery clears query error; policy tests; 93 tests pass |

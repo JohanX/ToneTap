@@ -92,6 +92,7 @@ public final class AudioTapEngine: ObservableObject {
     var selectedHardwareVolumeMechanism: HardwareVolumeMechanism?
     var globalTapRetryAttempts = 0
     var nextGlobalTapRetryDate: Date?
+    var deviceQueryErrorMessage: String?
 
     @Published public internal(set) var outputDevices: [OutputAudioDevice] = []
     @Published public internal(set) var inputDevices: [InputAudioDevice] = []
