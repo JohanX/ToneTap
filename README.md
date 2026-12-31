@@ -42,7 +42,7 @@ open build/ToneTap.app
 
 `build-app.sh` builds the release binary, assembles `build/ToneTap.app` from `Packaging/Info.plist`, and ad-hoc signs the bundle. Grant **System Audio Recording** permission on first use.
 
-Because the app is ad-hoc signed, macOS may ask for permission again after rebuilding. If you download a release build from GitHub, Gatekeeper may require right-clicking the app and choosing **Open** the first time.
+Because the app is ad-hoc signed, macOS may ask for permission again after rebuilding. If you download a release build from GitHub, Gatekeeper may require right-clicking the app and choosing **Open** the first time. For Developer ID signing, notarization, and the entitlements audit, see [`docs/RELEASE_HARDENING.md`](docs/RELEASE_HARDENING.md).
 
 ## Tests
 

@@ -196,8 +196,8 @@ Priority counts: **P0 = 2**, **P1 = 13**, **P2 = 13**, **P3 = 6**.
   - `Scripts/test.sh` adds CLT `Testing.framework` search paths only when `xcode-select -p` points at `/Library/Developer/CommandLineTools`; Xcode/custom toolchain uses plain `swift test` (verified with stub `xcode-select`/`swift` and real CLT run).
 - [ ] **F29 — Test coverage & README** (P3, M/L — expanded per ext §3)
   - See §5.6 for DSP/HPF test matrix plus remaining engine/persistence/UI gaps; update README coverage claim.
-- [ ] **F4 release hardening follow-through** (P3, docs)
-  - Document Developer ID signing + notarization/stapling workflow if distributed; audit entitlements minimality; confirm reproducible artifact steps; ensure no credentials in repo/scripts. Keep local ad-hoc dev flow easy.
+- [x] **F4 release hardening follow-through** (P3, docs) — **DONE**
+  - `docs/RELEASE_HARDENING.md` documents Developer ID hardened signing, notarytool submit/staple, Gatekeeper verification, provenance steps, entitlements audit (no unnecessary entitlements; no library-validation exception), and credential hygiene; README links it; ad-hoc `./build-app.sh` flow unchanged; repo/scripts secret grep clean.
 
 **Phase 4 exit criteria:** lifecycle matrix executed with results recorded (including failures as tasks); media-key lifetime invariant documented/tested; low-priority bugs fixed; `Scripts/test.sh` robust on Xcode + CLT-only installs; full test suite passes; README accurate; final report A–G produced.
 
@@ -378,4 +378,5 @@ Update this log after each committed fix so work can resume after an interruptio
 | F25 error source isolation | Done | `5943c7a` | `EngineErrorStore` per-source errors, master controller nil clearing mirrored, app tap errors cleared on start/stop; isolation test; 104 tests pass |
 | F26 mute-key repeats | Done | `4d567e7` | `VolumeKeyPolicy.shouldApply` ignores toggleMute repeat; monitor still consumes consumed repeats; test; 105 tests pass |
 | F27 custom preset IDs | Done | `930e2a8` | UUID-based `CustomPresetID` with collision suffix, engine save uses it, legacy IDs preserved; tests; 106 tests pass |
-| F28 toolchain-aware test script | Done | (this commit) | CLT flags only when xcode-select is CLT; verified Xcode-stub path emits plain `test`; real CLT suite 106 tests pass |
+| F28 toolchain-aware test script | Done | `7d30c1f` | CLT flags only when xcode-select is CLT; verified Xcode-stub path emits plain `test`; real CLT suite 106 tests pass |
+| F4 release hardening docs | Done | (this commit) | Developer ID signing/notarization/stapling workflow, entitlements audit, reproducible steps, credential hygiene doc; README link; secret grep clean |
