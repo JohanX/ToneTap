@@ -196,7 +196,7 @@ extension AudioTapEngine {
 
     public func setForceSoftwareVolume(_ force: Bool, for device: OutputAudioDevice) {
         forceSoftwareByUID[device.uid] = force
-        persistState()
+        persistImmediately()
         applyMasterOutputState()
     }
 

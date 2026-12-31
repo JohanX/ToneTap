@@ -302,6 +302,87 @@ struct PersistenceTests {
         ))
     }
 
+    @Test("Snapshot tracker encodes only changed persistence domains")
+    func snapshotTrackerDirtyDomains() {
+        var tracker = PersistenceSnapshotTracker()
+        let settings = AppAudioSettings.standard
+        let preset = EQPreset(
+            id: "custom-snapshot",
+            name: "Snapshot",
+            preampDB: 0,
+            bandsDB: Array(repeating: 0, count: 10),
+            highPassHz: 120,
+            isCustom: true
+        )
+        let master = PersistedMasterState(volume: 0.6, muted: false, balance: 0)
+        tracker.reset(
+            appSettings: ["com.example.app": settings],
+            customPresets: [preset],
+            forceSoftware: ["usb": true],
+            masterState: master
+        )
+        #expect(tracker.dirtyFlags(
+            appSettings: ["com.example.app": settings],
+            customPresets: [preset],
+            forceSoftware: ["usb": true],
+            masterState: master
+        ).isEmpty)
+
+        // Runtime-only pid fallback entries never dirty persisted app settings.
+        var withPID = settings
+        withPID.volume = 2
+        #expect(tracker.dirtyFlags(
+            appSettings: ["com.example.app": settings, "pid.123": withPID],
+            customPresets: [preset],
+            forceSoftware: ["usb": true],
+            masterState: master
+        ).isEmpty)
+
+        let nextMaster = PersistedMasterState(volume: 0.4, muted: false, balance: 0)
+        #expect(tracker.dirtyFlags(
+            appSettings: ["com.example.app": settings],
+            customPresets: [preset],
+            forceSoftware: ["usb": true],
+            masterState: nextMaster
+        ) == .masterState)
+        tracker.markMasterStatePersisted(nextMaster)
+        #expect(tracker.dirtyFlags(
+            appSettings: ["com.example.app": settings],
+            customPresets: [preset],
+            forceSoftware: ["usb": true],
+            masterState: nextMaster
+        ).isEmpty)
+
+        var changedSettings = settings
+        changedSettings.volume = 1.5
+        #expect(tracker.dirtyFlags(
+            appSettings: ["com.example.app": changedSettings],
+            customPresets: [preset],
+            forceSoftware: ["usb": true],
+            masterState: nextMaster
+        ) == .appSettings)
+        #expect(tracker.dirtyFlags(
+            appSettings: ["com.example.app": settings],
+            customPresets: [],
+            forceSoftware: ["usb": true],
+            masterState: nextMaster
+        ) == .customPresets)
+        #expect(tracker.dirtyFlags(
+            appSettings: ["com.example.app": settings],
+            customPresets: [preset],
+            forceSoftware: ["usb": false],
+            masterState: nextMaster
+        ) == .forceSoftware)
+
+        tracker.markAppSettingsPersisted(["com.example.app": changedSettings])
+        #expect(!tracker.dirtyFlags(
+            appSettings: ["com.example.app": changedSettings],
+            customPresets: [preset],
+            forceSoftware: ["usb": true],
+            masterState: nextMaster
+        ).contains(.appSettings))
+    }
+
     @Test("Ephemeral pid fallback settings are never persisted and are pruned on exit")
     func ephemeralPIDSettings() {
         var settings: [String: AppAudioSettings] = [

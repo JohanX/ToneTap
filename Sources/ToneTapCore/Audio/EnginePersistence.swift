@@ -91,6 +91,81 @@ public enum PersistenceDiagnostic: Equatable, Sendable {
     }
 }
 
+public struct PersistenceDirtyFlags: OptionSet, Equatable, Sendable {
+    public let rawValue: Int
+
+    public init(rawValue: Int) {
+        self.rawValue = rawValue
+    }
+
+    public static let appSettings = PersistenceDirtyFlags(rawValue: 1 << 0)
+    public static let customPresets = PersistenceDirtyFlags(rawValue: 1 << 1)
+    public static let forceSoftware = PersistenceDirtyFlags(rawValue: 1 << 2)
+    public static let masterState = PersistenceDirtyFlags(rawValue: 1 << 3)
+}
+
+/// Tracks the last successfully persisted value for each domain so only changed
+/// payloads are encoded/written. App settings are compared after filtering
+/// ephemeral `pid.*` keys.
+public struct PersistenceSnapshotTracker: Equatable, Sendable {
+    private var appSettings: [String: AppAudioSettings]?
+    private var customPresets: [EQPreset]?
+    private var forceSoftware: [String: Bool]?
+    private var masterState: PersistedMasterState?
+
+    public init() {}
+
+    public mutating func reset(
+        appSettings: [String: AppAudioSettings],
+        customPresets: [EQPreset],
+        forceSoftware: [String: Bool],
+        masterState: PersistedMasterState
+    ) {
+        self.appSettings = EphemeralSettingsPolicy.persistentSubset(appSettings)
+        self.customPresets = customPresets
+        self.forceSoftware = forceSoftware
+        self.masterState = masterState
+    }
+
+    public func dirtyFlags(
+        appSettings: [String: AppAudioSettings],
+        customPresets: [EQPreset],
+        forceSoftware: [String: Bool],
+        masterState: PersistedMasterState
+    ) -> PersistenceDirtyFlags {
+        var flags: PersistenceDirtyFlags = []
+        if self.appSettings != EphemeralSettingsPolicy.persistentSubset(appSettings) {
+            flags.insert(.appSettings)
+        }
+        if self.customPresets != customPresets {
+            flags.insert(.customPresets)
+        }
+        if self.forceSoftware != forceSoftware {
+            flags.insert(.forceSoftware)
+        }
+        if self.masterState != masterState {
+            flags.insert(.masterState)
+        }
+        return flags
+    }
+
+    public mutating func markAppSettingsPersisted(_ settings: [String: AppAudioSettings]) {
+        appSettings = EphemeralSettingsPolicy.persistentSubset(settings)
+    }
+
+    public mutating func markCustomPresetsPersisted(_ presets: [EQPreset]) {
+        customPresets = presets
+    }
+
+    public mutating func markForceSoftwarePersisted(_ overrides: [String: Bool]) {
+        forceSoftware = overrides
+    }
+
+    public mutating func markMasterStatePersisted(_ state: PersistedMasterState) {
+        masterState = state
+    }
+}
+
 /// Versioned UserDefaults persistence with entry-by-entry decoding, validation,
 /// legacy migration, and preservation of unreadable payloads.
 ///
@@ -414,7 +489,8 @@ public final class EnginePersistenceStore {
 
     // MARK: - Save
 
-    public func saveAppSettings(_ settings: [String: AppAudioSettings]) {
+    @discardableResult
+    public func saveAppSettings(_ settings: [String: AppAudioSettings]) -> Bool {
         saveEnvelope(
             EphemeralSettingsPolicy.persistentSubset(settings),
             domain: .appSettings,
@@ -422,31 +498,37 @@ public final class EnginePersistenceStore {
         )
     }
 
-    public func saveCustomPresets(_ presets: [EQPreset]) {
+    @discardableResult
+    public func saveCustomPresets(_ presets: [EQPreset]) -> Bool {
         saveEnvelope(presets, domain: .customPresets, key: Keys.customPresets)
     }
 
-    public func saveForceSoftware(_ overrides: [String: Bool]) {
+    @discardableResult
+    public func saveForceSoftware(_ overrides: [String: Bool]) -> Bool {
         saveEnvelope(overrides, domain: .forceSoftware, key: Keys.forceSoftware)
     }
 
-    public func saveMasterState(_ state: PersistedMasterState) {
+    @discardableResult
+    public func saveMasterState(_ state: PersistedMasterState) -> Bool {
         saveEnvelope(state.validated(), domain: .masterState, key: Keys.masterState)
     }
 
+    @discardableResult
     private func saveEnvelope<Entries: Encodable>(
         _ entries: Entries,
         domain: PersistenceDomain,
         key: String
-    ) {
+    ) -> Bool {
         do {
             let data = try JSONEncoder().encode(Envelope(
                 schemaVersion: Self.currentSchemaVersion,
                 entries: entries
             ))
             write(key, data)
+            return true
         } catch {
             record(.encodeFailed(domain: domain))
+            return false
         }
     }
 

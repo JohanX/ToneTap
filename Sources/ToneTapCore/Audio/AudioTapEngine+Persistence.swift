@@ -20,18 +20,48 @@ extension AudioTapEngine {
         persistenceScheduler.flush()
     }
 
-    func persistState() {
-        let store = persistenceStore
-        store.saveAppSettings(appSettings)
-        store.saveCustomPresets(customPresets)
-        store.saveForceSoftware(forceSoftwareByUID)
-        store.saveMasterState(PersistedMasterState(
+    /// Persists immediately and cancels any pending debounced write so a
+    /// mutation that already schedules persistence cannot double-write.
+    func persistImmediately() {
+        persistenceScheduler.cancel()
+        persistState()
+    }
+
+    func currentMasterState() -> PersistedMasterState {
+        PersistedMasterState(
             volume: masterVolume,
             muted: masterMuted,
             balance: masterBalance,
             inputVolume: inputVolume,
             inputMuted: inputMuted
-        ))
+        )
+    }
+
+    func persistState() {
+        let store = persistenceStore
+        let master = currentMasterState().validated()
+        let dirty = persistenceTracker.dirtyFlags(
+            appSettings: appSettings,
+            customPresets: customPresets,
+            forceSoftware: forceSoftwareByUID,
+            masterState: master
+        )
+        if dirty.contains(.appSettings),
+           store.saveAppSettings(appSettings) {
+            persistenceTracker.markAppSettingsPersisted(appSettings)
+        }
+        if dirty.contains(.customPresets),
+           store.saveCustomPresets(customPresets) {
+            persistenceTracker.markCustomPresetsPersisted(customPresets)
+        }
+        if dirty.contains(.forceSoftware),
+           store.saveForceSoftware(forceSoftwareByUID) {
+            persistenceTracker.markForceSoftwarePersisted(forceSoftwareByUID)
+        }
+        if dirty.contains(.masterState),
+           store.saveMasterState(master) {
+            persistenceTracker.markMasterStatePersisted(master.validated())
+        }
     }
 
     func loadPersistedState() {
@@ -52,5 +82,14 @@ extension AudioTapEngine {
             inputVolume = masterState.inputVolume
             inputMuted = masterState.inputMuted
         }
+        // Seed dirty tracking with the state that was loaded (or engine
+        // defaults when no payload existed), so the first write encodes only
+        // domains that actually change after launch.
+        persistenceTracker.reset(
+            appSettings: appSettings,
+            customPresets: customPresets,
+            forceSoftware: forceSoftwareByUID,
+            masterState: currentMasterState()
+        )
     }
 }

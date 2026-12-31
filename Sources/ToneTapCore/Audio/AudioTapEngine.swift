@@ -93,6 +93,7 @@ public final class AudioTapEngine: ObservableObject {
     var globalTapRetryAttempts = 0
     var nextGlobalTapRetryDate: Date?
     var deviceQueryErrorMessage: String?
+    var persistenceTracker = PersistenceSnapshotTracker()
 
     @Published public internal(set) var outputDevices: [OutputAudioDevice] = []
     @Published public internal(set) var inputDevices: [InputAudioDevice] = []

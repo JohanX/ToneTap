@@ -7,6 +7,9 @@ public final class DebouncedPersister {
     private let delay: Duration
     private let persist: @MainActor () -> Void
     private var task: Task<Void, Never>?
+    private var pending = false
+
+    public var hasPendingWrite: Bool { pending }
 
     public init(delay: Duration = .milliseconds(250), persist: @escaping @MainActor () -> Void) {
         self.delay = delay
@@ -14,6 +17,7 @@ public final class DebouncedPersister {
     }
 
     public func schedule() {
+        pending = true
         task?.cancel()
         task = Task { [weak self] in
             guard let self else { return }
@@ -23,18 +27,29 @@ public final class DebouncedPersister {
                 return
             }
             guard !Task.isCancelled else { return }
-            self.persist()
+            self.fireIfPending()
         }
     }
 
+    /// Flushes only when a debounced write is actually pending. A bare flush
+    /// (for example at quit with no edits) performs no persistence work.
     public func flush() {
+        guard pending else { return }
         task?.cancel()
         task = nil
-        persist()
+        fireIfPending()
     }
 
     public func cancel() {
+        pending = false
         task?.cancel()
         task = nil
+    }
+
+    private func fireIfPending() {
+        guard pending else { return }
+        pending = false
+        task = nil
+        persist()
     }
 }

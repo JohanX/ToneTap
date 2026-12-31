@@ -169,8 +169,8 @@ Priority counts: **P0 = 2**, **P1 = 13**, **P2 = 13**, **P3 = 6**.
   - Cached menu-bar symbol images/font; removed redundant `receive(on:)` on main-actor publisher; deduplicated updates via `StatusItemPresentation` (muted/rounded percent derived symbol+title; non-finite safe); test added; manual menu-bar CPU capture pending.
 - [x] **F21 — Lazy HUD creation** (P2, S) — **DONE**
   - `VolumeHUDController` created via `ensureVolumeHUDController()` only on first media-key action or software-volume activation; removed launch-time HUD creation; app build verified; manual idle-memory capture pending.
-- [ ] **F22 — Persistence write efficiency** (P2, M)
-  - Dirty-key tracking; avoid double write on `saveCustomPreset`; flush only when pending; reuse single debounce task/timer. Coordinate with `F3` load/save structure.
+- [x] **F22 — Persistence write efficiency** (P2, M) — **DONE**
+  - `PersistenceSnapshotTracker` + dirty-domain checks encode/write only changed payloads on successful save; immediate engine saves cancel pending debounce and write once (no `saveCustomPreset` double write); `DebouncedPersister` tracks pending state, flush/cancel are no-ops when idle, single task slot; snapshot and debounce tests added.
 - [ ] **F23 — Poll allocations/lookups** (P2, S)
   - Struct signature instead of interpolated strings; check `proc.bundleID` in `byBundle` before `NSRunningApplication` lookup; precompute pinned/tapped flags before sorting.
 - [ ] **F24 — Default-device change device probing** (P2, S)
@@ -369,4 +369,5 @@ Update this log after each committed fix so work can resume after an interruptio
 | F16 per-row meters | Done | `33097e5` | Per-bundleID `MeterRowModel` observables; UI meters observe only their row; publication isolation test added; manual Instruments UI capture pending; 94 tests pass |
 | F17 RT hot path | Done | `e7f01ce` | Flat setup/delay/scratch pointers; memset only when unwritten; maxmgv skip + vectorized limiter; parity test; bench bypass -41%, 10-band -3%, overdrive -2%; RT-safety audit; 95 tests pass |
 | F20 status item dedupe | Done | `12500b7` | Cached symbol images/font, dropped redundant receive(on:), `StatusItemPresentation` dedupe + test; manual menu-bar CPU capture pending; 96 tests pass |
-| F21 lazy HUD | Done | (this commit) | HUD created only on first media-key show or software-volume activation; launch-time creation removed; build verified; manual idle-memory capture pending; 96 tests pass |
+| F21 lazy HUD | Done | `0ab5742` | HUD created only on first media-key show or software-volume activation; launch-time creation removed; build verified; manual idle-memory capture pending; 96 tests pass |
+| F22 persistence efficiency | Done | (this commit) | Dirty-domain snapshot tracker; only changed payloads encoded/written; immediate saves cancel debounce (no double write); flush only pending; tests added; 98 tests pass |

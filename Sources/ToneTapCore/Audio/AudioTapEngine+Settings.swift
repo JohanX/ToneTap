@@ -139,7 +139,7 @@ extension AudioTapEngine {
         )
         customPresets.append(preset)
         updateSettings(for: app.bundleID) { $0.eqPresetID = preset.id }
-        persistState()
+        persistImmediately()
         return nil
     }
 
@@ -149,6 +149,6 @@ extension AudioTapEngine {
             s.eqPresetID = "custom-modified"
             appSettings[bundleID] = s
         }
-        persistState()
+        persistImmediately()
     }
 }

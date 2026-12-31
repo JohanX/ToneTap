@@ -44,6 +44,18 @@ improvement for optimizations that are accepted. At 48 kHz a 512-frame block is
 
 ## After-item measurements
 
+### F22 — Persistence write efficiency
+
+- Structural change: `PersistenceSnapshotTracker` compares each domain and
+  `persistState()` encodes/writes only dirty domains; successful saves update
+  snapshots (failed encodes retry next pass). `DebouncedPersister.flush()`
+  writes only when a write is pending and `cancel()` clears pending work.
+  Engine immediate saves (`saveCustomPreset`, `deleteCustomPreset`,
+  `setForceSoftwareVolume`) cancel the pending debounce before persisting once,
+  removing the prior double write. Tracker and debounce behavior are covered by
+  deterministic tests; store save+load microbenchmark remains ~456 µs for a
+  full 20-app round-trip (unchanged by design).
+
 ### F21 — Lazy HUD creation
 
 - `VolumeHUDController` is no longer created in `bindMediaKeys` at launch; it is

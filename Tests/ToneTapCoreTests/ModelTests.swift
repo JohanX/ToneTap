@@ -239,6 +239,11 @@ struct ModelTests {
     }
 }
 
+@MainActor
+private final class PersisterWriteBox {
+    var count = 0
+}
+
 @Suite("Debounced persistence")
 struct DebouncedPersisterTests {
     @Test("High-frequency edits coalesce and flush writes the latest value")
@@ -272,5 +277,36 @@ struct DebouncedPersisterTests {
         #expect(writes == [3, 4])
         try await Task.sleep(for: .milliseconds(60))
         #expect(writes == [3, 4])
+    }
+
+    @Test("Flush and cancel perform no write when nothing is pending")
+    @MainActor
+    func flushOnlyPending() async throws {
+        let box = PersisterWriteBox()
+        let persister = DebouncedPersister(delay: .milliseconds(20)) {
+            box.count += 1
+        }
+
+        persister.flush()
+        persister.cancel()
+        persister.flush()
+        #expect(box.count == 0)
+        #expect(!persister.hasPendingWrite)
+
+        persister.schedule()
+        #expect(persister.hasPendingWrite)
+        persister.cancel()
+        #expect(!persister.hasPendingWrite)
+        persister.flush()
+        try await Task.sleep(for: .milliseconds(50))
+        #expect(box.count == 0)
+
+        persister.schedule()
+        persister.flush()
+        #expect(box.count == 1)
+        #expect(!persister.hasPendingWrite)
+        persister.flush()
+        try await Task.sleep(for: .milliseconds(50))
+        #expect(box.count == 1)
     }
 }
