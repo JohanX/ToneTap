@@ -186,8 +186,8 @@ Priority counts: **P0 = 2**, **P1 = 13**, **P2 = 13**, **P3 = 6**.
   - `StagedTeardown` reverse-order/idempotent rollback seam used by both per-app and global tap creation; wake refresh trigger added; `docs/LIFECYCLE_VALIDATION.md` records ownership/transition audit, automated coverage, and 12-scenario manual matrix (Pending manual due headless environment). 3 lifecycle tests added.
 - [x] **U4 — Media-key event-tap lifetime verification/hardening** (P3, S — new, external §8) — **CODE/DOC DONE; MANUAL MEDIA-KEY CHECKS PENDING**
   - Audited tap ownership/callback context; added idempotent `teardownTapResources()` (disable tap → remove run-loop source → invalidate port) used by `invalidate()` and defensive `deinit`; applicationWillTerminate invalidate-then-nil order preserved; `docs/MEDIA_KEY_LIFETIME.md` records invariants, pass-through/batch behavior, and manual validation checklist.
-- [ ] **F25 — Stale/cross-cleared `lastError`** (P3, S)
-  - Per-source error state or mirror controller `lastError` including nil on active master path; clear app-tap error when tap stops.
+- [x] **F25 — Stale/cross-cleared `lastError`** (P3, S) — **DONE**
+  - `EngineErrorStore` isolates master-output, device-query, output/input-switch, and per-app-tap errors; `lastError` mirrors deterministic priority; `applyMasterOutputState` mirrors controller `lastError` including nil on active path; app-tap errors clear on successful tap/start/stop; test covers cross-source clear isolation.
 - [ ] **F26 — Ignore mute-key repeats** (P3, S)
   - Skip action on `.repeatKey` for `.toggleMute`, still consume event.
 - [ ] **F27 — Custom preset IDs** (P3, S — duplicate of ext §4)
@@ -374,4 +374,5 @@ Update this log after each committed fix so work can resume after an interruptio
 | F23 poll allocations/lookups | Done | `9c5ec61` | Structured owner-cache signature, bundle ID fast path before AppKit lookup, precomputed sort flags; tests added; 99 tests pass |
 | F24 default-change probing | Done | `54abc2a` | Cached default-flag update without capability re-probe, full-refresh fallback if missing; output/input paths updated; tests added; 100 tests pass |
 | U3 lifecycle audit | Automated done; manual pending | `80c4050` | StagedTeardown seam for per-app/global creation cleanup, wake refresh, lifecycle audit doc + manual matrix, 3 lifecycle tests; 103 tests pass; manual matrix marked pending |
-| U4 media-key lifetime | Code/doc done; manual pending | (this commit) | Defensive idempotent teardown in invalidate + deinit, ownership/lifetime doc with manual media-key checklist; build + 103 tests pass |
+| U4 media-key lifetime | Code/doc done; manual pending | `9192b2b` | Defensive idempotent teardown in invalidate + deinit, ownership/lifetime doc with manual media-key checklist; build + 103 tests pass |
+| F25 error source isolation | Done | (this commit) | `EngineErrorStore` per-source errors, master controller nil clearing mirrored, app tap errors cleared on start/stop; isolation test; 104 tests pass |

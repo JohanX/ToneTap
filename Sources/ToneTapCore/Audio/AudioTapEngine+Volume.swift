@@ -216,9 +216,9 @@ extension AudioTapEngine {
             &mutableID
         )
         if status != noErr {
-            lastError = "Failed to switch output device (OSStatus \(status))"
+            updateError(.outputSwitch, "Failed to switch output device (OSStatus \(status))")
         } else {
-            lastError = nil
+            updateError(.outputSwitch, nil)
             handleDefaultOutputChanged()
         }
     }
@@ -239,13 +239,13 @@ extension AudioTapEngine {
             &mutableID
         )
         if status == noErr {
-            lastError = nil
+            updateError(.inputSwitch, nil)
             if !refreshDefaultInputFlagsFromCache() {
                 refreshDevices()
             }
             syncInputStateFromHardware()
         } else {
-            lastError = "Failed to switch input device (OSStatus \(status))"
+            updateError(.inputSwitch, "Failed to switch input device (OSStatus \(status))")
         }
     }
 
@@ -527,9 +527,7 @@ extension AudioTapEngine {
             forced: device.map { isSoftwareVolumeForced(for: $0) } ?? false
         )
         softwareVolumeActive = masterOutputController.softwareVolumeActive
-        if let error = masterOutputController.lastError {
-            lastError = error
-        }
+        updateError(.masterOutput, masterOutputController.lastError)
         if let device, globalTapHandle?.targetDeviceUID == device.uid {
             globalTapRetryAttempts = 0
             nextGlobalTapRetryDate = nil
@@ -704,14 +702,12 @@ extension AudioTapEngine {
         let status = AudioHardwareCreateProcessTap(description, &tapID)
         guard status == noErr else {
             let message = describeTapError(status)
-            lastError = message
             throw AudioTapFailure(message)
         }
         var staged = StagedTeardown()
         staged.add { AudioHardwareDestroyProcessTap(tapID) }
         if let formatError = EQProcessor.tapFormatValidationError(for: tapID) {
             staged.rollback()
-            lastError = formatError
             throw AudioTapFailure(formatError)
         }
 
@@ -741,7 +737,6 @@ extension AudioTapEngine {
         guard aggStatus == noErr else {
             staged.rollback()
             let message = "Aggregate device creation failed (OSStatus \(aggStatus))."
-            lastError = message
             throw AudioTapFailure(message)
         }
         staged.add { AudioHardwareDestroyAggregateDevice(aggID) }
@@ -756,7 +751,6 @@ extension AudioTapEngine {
         guard procStatus == noErr, let validProcID = procID else {
             staged.rollback()
             let message = "Audio IOProc setup failed (OSStatus \(procStatus))."
-            lastError = message
             throw AudioTapFailure(message)
         }
         staged.add { AudioDeviceDestroyIOProcID(aggID, validProcID) }
@@ -765,7 +759,6 @@ extension AudioTapEngine {
         guard startStatus == noErr else {
             staged.rollback()
             let message = "Audio device start failed (OSStatus \(startStatus))."
-            lastError = message
             throw AudioTapFailure(message)
         }
         staged.commit()
@@ -781,7 +774,7 @@ extension AudioTapEngine {
         )
         globalTapExcludedProcessIDs = Set(excluded)
         softwareVolumeActive = true
-        lastError = nil
+        updateError(.masterOutput, nil)
         activeTapCount = activeTaps.count + 1
         updateSampleRateObservers()
     }
@@ -821,7 +814,7 @@ extension AudioTapEngine {
             try startGlobalSoftwareVolumeTap(targetDevice: device)
         } catch {
             softwareVolumeActive = false
-            lastError = error.localizedDescription
+            updateError(.masterOutput, error.localizedDescription)
         }
     }
 }

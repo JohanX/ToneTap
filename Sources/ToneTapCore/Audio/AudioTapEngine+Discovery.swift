@@ -43,14 +43,8 @@ extension AudioTapEngine {
         }
         if let deviceQueryError {
             logger.error("Device refresh query failed: \(deviceQueryError, privacy: .public); treating device list as empty")
-            deviceQueryErrorMessage = deviceQueryError
-            lastError = deviceQueryError
-        } else if let previousMessage = deviceQueryErrorMessage {
-            deviceQueryErrorMessage = nil
-            if lastError == previousMessage {
-                lastError = nil
-            }
         }
+        updateError(.deviceQuery, deviceQueryError)
 
         let defaultOutID = getDefaultDeviceID(selector: kAudioHardwarePropertyDefaultOutputDevice)
         let defaultInID = getDefaultDeviceID(selector: kAudioHardwarePropertyDefaultInputDevice)

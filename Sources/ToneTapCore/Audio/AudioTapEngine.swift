@@ -92,8 +92,16 @@ public final class AudioTapEngine: ObservableObject {
     var selectedHardwareVolumeMechanism: HardwareVolumeMechanism?
     var globalTapRetryAttempts = 0
     var nextGlobalTapRetryDate: Date?
-    var deviceQueryErrorMessage: String?
+    var errorStore = EngineErrorStore()
     var persistenceTracker = PersistenceSnapshotTracker()
+
+    func updateError(_ source: EngineErrorStore.Source, _ message: String?) {
+        errorStore.set(message, for: source)
+        let next = errorStore.current
+        if lastError != next {
+            lastError = next
+        }
+    }
 
     @Published public internal(set) var outputDevices: [OutputAudioDevice] = []
     @Published public internal(set) var inputDevices: [InputAudioDevice] = []

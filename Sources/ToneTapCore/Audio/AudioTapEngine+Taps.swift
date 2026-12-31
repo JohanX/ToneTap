@@ -98,7 +98,7 @@ extension AudioTapEngine {
                     try startTap(for: app, processObjectIDs: processIDs, targetDevice: targetDevice, settings: s)
                 } catch {
                     logger.error("Tap start failed for \(app.bundleID): \(error.localizedDescription)")
-                    lastError = error.localizedDescription
+                    updateError(.appTap(app.bundleID), error.localizedDescription)
                 }
             }
         }
@@ -130,7 +130,7 @@ extension AudioTapEngine {
         let uniqueIDs = ProcessObjectResolution.normalizedTapProcessIDs(processObjectIDs)
         guard !uniqueIDs.isEmpty else {
             let message = "No audio process objects available for \(app.displayName)."
-            lastError = message
+            updateError(.appTap(app.bundleID), message)
             throw AudioTapFailure(message)
         }
 
@@ -145,7 +145,7 @@ extension AudioTapEngine {
         let status = AudioHardwareCreateProcessTap(description, &tapID)
         guard status == noErr else {
             let message = describeTapError(status)
-            lastError = message
+            updateError(.appTap(app.bundleID), message)
             throw AudioTapFailure(message)
         }
         var staged = StagedTeardown()
@@ -153,7 +153,7 @@ extension AudioTapEngine {
 
         if let formatError = EQProcessor.tapFormatValidationError(for: tapID) {
             staged.rollback()
-            lastError = formatError
+            updateError(.appTap(app.bundleID), formatError)
             throw AudioTapFailure(formatError)
         }
 
@@ -169,7 +169,7 @@ extension AudioTapEngine {
         guard initialConfiguration == .applied else {
             staged.rollback()
             let message = "EQ setup failed for \(app.displayName); tap was not started."
-            lastError = message
+            updateError(.appTap(app.bundleID), message)
             throw AudioTapFailure(message)
         }
         applyAppTapGainAndBalance(
@@ -201,7 +201,7 @@ extension AudioTapEngine {
         guard aggStatus == noErr else {
             staged.rollback()
             let message = "Aggregate device failed for \(app.displayName) (OSStatus \(aggStatus))."
-            lastError = message
+            updateError(.appTap(app.bundleID), message)
             throw AudioTapFailure(message)
         }
         staged.add { AudioHardwareDestroyAggregateDevice(aggregateID) }
@@ -216,7 +216,7 @@ extension AudioTapEngine {
         guard procStatus == noErr, let validProcID = ioProcID else {
             staged.rollback()
             let message = "IOProc setup failed for \(app.displayName) (OSStatus \(procStatus))."
-            lastError = message
+            updateError(.appTap(app.bundleID), message)
             throw AudioTapFailure(message)
         }
         staged.add { AudioDeviceDestroyIOProcID(aggregateID, validProcID) }
@@ -225,7 +225,7 @@ extension AudioTapEngine {
         guard startStatus == noErr else {
             staged.rollback()
             let message = "Audio start failed for \(app.displayName) (OSStatus \(startStatus))."
-            lastError = message
+            updateError(.appTap(app.bundleID), message)
             throw AudioTapFailure(message)
         }
         staged.commit()
@@ -244,7 +244,7 @@ extension AudioTapEngine {
                 settings: settings
             )
         )
-        lastError = nil
+        updateError(.appTap(app.bundleID), nil)
         activeTapCount = activeTaps.count + (globalTapHandle != nil ? 1 : 0)
         updateSampleRateObservers()
     }
@@ -264,6 +264,7 @@ extension AudioTapEngine {
             activeTapCount = activeTaps.count + (globalTapHandle != nil ? 1 : 0)
             meterLevels.setLevel(0, for: bundleID)
         }
+        updateError(.appTap(bundleID), nil)
         if refreshGlobalExclusions {
             refreshGlobalTapExclusionsIfNeeded()
         }
