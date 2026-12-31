@@ -1,6 +1,8 @@
 import Foundation
 
 public struct EQPreset: Identifiable, Codable, Equatable, Sendable {
+    public static let minimumHighPassHz: Float = 20.0
+    public static let maximumHighPassHz: Float = 240.0
     public static let defaultHighPassHz: Float = 20.0
 
     public let id: String
@@ -46,5 +48,27 @@ public struct EQPreset: Identifiable, Codable, Equatable, Sendable {
         highPassHz = try container.decodeIfPresent(Float.self, forKey: .highPassHz)
             ?? EQPreset.defaultHighPassHz
         isCustom = try container.decodeIfPresent(Bool.self, forKey: .isCustom) ?? false
+    }
+
+    /// Validates and clamps a persisted custom preset. Returns nil when the
+    /// record is structurally invalid (empty identity or wrong band count /
+    /// non-finite values) so other valid presets can still be loaded.
+    public func validatedForPersistence() -> EQPreset? {
+        guard !id.isEmpty,
+              !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              preampDB.isFinite,
+              highPassHz.isFinite,
+              bandsDB.count == 10,
+              bandsDB.allSatisfy(\.isFinite) else {
+            return nil
+        }
+        return EQPreset(
+            id: id,
+            name: name,
+            preampDB: max(-12, min(12, preampDB)),
+            bandsDB: bandsDB.map { max(-12, min(12, $0)) },
+            highPassHz: max(Self.minimumHighPassHz, min(Self.maximumHighPassHz, highPassHz)),
+            isCustom: isCustom
+        )
     }
 }

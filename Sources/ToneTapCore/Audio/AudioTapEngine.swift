@@ -10,10 +10,16 @@ import OSLog
 public final class AudioTapEngine: ObservableObject {
     let logger = Logger(subsystem: "com.tonetap.macos", category: "AudioTapEngine")
     let defaults = UserDefaults.standard
-    let settingsKey = "tonetap.appSettings.v1"
-    let customPresetsKey = "tonetap.customPresets.v1"
-    let forceSoftwareKey = "tonetap.forceSoftwareByUID.v1"
-    let masterStateKey = "tonetap.masterState.v1"
+
+    lazy var persistenceStore: EnginePersistenceStore = {
+        let defaults = self.defaults
+        let logger = self.logger
+        return EnginePersistenceStore(
+            read: { defaults.data(forKey: $0) },
+            write: { defaults.set($1, forKey: $0) },
+            log: { logger.error("\($0, privacy: .public)") }
+        )
+    }()
 
     struct ActiveTapHandle {
         let tapID: AudioObjectID

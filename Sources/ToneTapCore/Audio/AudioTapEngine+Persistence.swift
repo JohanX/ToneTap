@@ -10,12 +10,6 @@ import OSLog
 extension AudioTapEngine {
     // MARK: - Persistence
 
-    struct PersistedMasterState: Codable {
-        let volume: Float
-        let muted: Bool
-        let balance: Float
-    }
-
     /// Coalesces high-frequency UI edits (slider drags) into a single write while
     /// keeping persistence responsive. Call `flushPendingPersistence()` before quit.
     func schedulePersistState() {
@@ -27,44 +21,32 @@ extension AudioTapEngine {
     }
 
     func persistState() {
-        if let data = try? JSONEncoder().encode(appSettings) {
-            defaults.set(data, forKey: settingsKey)
-        }
-        if let data = try? JSONEncoder().encode(customPresets) {
-            defaults.set(data, forKey: customPresetsKey)
-        }
-        if let data = try? JSONEncoder().encode(forceSoftwareByUID) {
-            defaults.set(data, forKey: forceSoftwareKey)
-        }
-        let master = PersistedMasterState(volume: masterVolume, muted: masterMuted, balance: masterBalance)
-        if let data = try? JSONEncoder().encode(master) {
-            defaults.set(data, forKey: masterStateKey)
-        }
+        let store = persistenceStore
+        store.saveAppSettings(appSettings)
+        store.saveCustomPresets(customPresets)
+        store.saveForceSoftware(forceSoftwareByUID)
+        store.saveMasterState(PersistedMasterState(
+            volume: masterVolume,
+            muted: masterMuted,
+            balance: masterBalance
+        ))
     }
 
     func loadPersistedState() {
-        if let data = defaults.data(forKey: settingsKey),
-           let decoded = try? JSONDecoder().decode([String: AppAudioSettings].self, from: data) {
-            var sanitized = decoded
-            for (bundleID, var settings) in sanitized {
-                settings.enforceVolumeRange()
-                sanitized[bundleID] = settings
-            }
-            appSettings = sanitized
+        let loaded = persistenceStore.load()
+        if let appSettings = loaded.appSettings {
+            self.appSettings = appSettings
         }
-        if let data = defaults.data(forKey: customPresetsKey),
-           let decoded = try? JSONDecoder().decode([EQPreset].self, from: data) {
-            customPresets = decoded
+        if let customPresets = loaded.customPresets {
+            self.customPresets = customPresets
         }
-        if let data = defaults.data(forKey: forceSoftwareKey),
-           let decoded = try? JSONDecoder().decode([String: Bool].self, from: data) {
-            forceSoftwareByUID = decoded
+        if let forceSoftwareByUID = loaded.forceSoftwareByUID {
+            self.forceSoftwareByUID = forceSoftwareByUID
         }
-        if let data = defaults.data(forKey: masterStateKey),
-           let decoded = try? JSONDecoder().decode(PersistedMasterState.self, from: data) {
-            masterVolume = decoded.volume
-            masterMuted = decoded.muted
-            masterBalance = decoded.balance
+        if let masterState = loaded.masterState {
+            masterVolume = masterState.volume
+            masterMuted = masterState.muted
+            masterBalance = masterState.balance
         }
     }
 }

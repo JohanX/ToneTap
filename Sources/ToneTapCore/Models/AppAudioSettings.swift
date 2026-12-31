@@ -14,6 +14,60 @@ public struct AppAudioSettings: Codable, Equatable, Sendable {
     public var magicBoost: Bool
     public var pinned: Bool
 
+    private enum CodingKeys: String, CodingKey {
+        case volume, muted, preferredOutputUID, eqPresetID, eqEnabled
+        case preampDB, bandsDB, highPassHz, stereoPan
+        case overdriveEnabled, magicBoost, pinned
+    }
+
+    public init(
+        volume: Float,
+        muted: Bool,
+        preferredOutputUID: String,
+        eqPresetID: String,
+        eqEnabled: Bool,
+        preampDB: Float,
+        bandsDB: [Float],
+        highPassHz: Float,
+        stereoPan: Float,
+        overdriveEnabled: Bool,
+        magicBoost: Bool,
+        pinned: Bool
+    ) {
+        self.volume = volume
+        self.muted = muted
+        self.preferredOutputUID = preferredOutputUID
+        self.eqPresetID = eqPresetID
+        self.eqEnabled = eqEnabled
+        self.preampDB = preampDB
+        self.bandsDB = bandsDB
+        self.highPassHz = highPassHz
+        self.stereoPan = stereoPan
+        self.overdriveEnabled = overdriveEnabled
+        self.magicBoost = magicBoost
+        self.pinned = pinned
+    }
+
+    /// Backward-compatible decoding: fields introduced after earlier payloads
+    /// use the same defaults as `AppAudioSettings.standard` when absent.
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        volume = try container.decodeIfPresent(Float.self, forKey: .volume) ?? 1.0
+        muted = try container.decodeIfPresent(Bool.self, forKey: .muted) ?? false
+        preferredOutputUID = try container.decodeIfPresent(String.self, forKey: .preferredOutputUID) ?? "default"
+        eqPresetID = try container.decodeIfPresent(String.self, forKey: .eqPresetID) ?? "flat"
+        eqEnabled = try container.decodeIfPresent(Bool.self, forKey: .eqEnabled) ?? true
+        preampDB = try container.decodeIfPresent(Float.self, forKey: .preampDB) ?? 0.0
+        bandsDB = try container.decodeIfPresent([Float].self, forKey: .bandsDB)
+            ?? Array(repeating: 0.0, count: 10)
+        highPassHz = try container.decodeIfPresent(Float.self, forKey: .highPassHz)
+            ?? EQPreset.defaultHighPassHz
+        stereoPan = try container.decodeIfPresent(Float.self, forKey: .stereoPan) ?? 0.0
+        overdriveEnabled = try container.decodeIfPresent(Bool.self, forKey: .overdriveEnabled) ?? false
+        magicBoost = try container.decodeIfPresent(Bool.self, forKey: .magicBoost) ?? false
+        pinned = try container.decodeIfPresent(Bool.self, forKey: .pinned) ?? false
+    }
+
     public static let standard = AppAudioSettings(
         volume: 1.0,
         muted: false,
@@ -43,6 +97,34 @@ public struct AppAudioSettings: Codable, Equatable, Sendable {
             return
         }
         volume = max(0, min(maxGain, volume))
+    }
+
+    /// Validates and clamps a persisted record. Returns nil for structurally
+    /// invalid records (non-finite values or a band array that is not 10 bands)
+    /// so persistence can drop the entry without discarding other valid apps.
+    public func validatedForPersistence() -> AppAudioSettings? {
+        guard volume.isFinite,
+              preampDB.isFinite,
+              highPassHz.isFinite,
+              stereoPan.isFinite,
+              bandsDB.count == 10,
+              bandsDB.allSatisfy(\.isFinite) else {
+            return nil
+        }
+        var copy = self
+        let maxVolume = Self.maximumVolume(overdriveEnabled: overdriveEnabled)
+        copy.volume = max(0, min(maxVolume, volume))
+        copy.preampDB = max(-12, min(12, preampDB))
+        copy.bandsDB = bandsDB.map { max(-12, min(12, $0)) }
+        copy.highPassHz = max(EQPreset.minimumHighPassHz, min(EQPreset.maximumHighPassHz, highPassHz))
+        copy.stereoPan = max(-1, min(1, stereoPan))
+        if copy.preferredOutputUID.isEmpty {
+            copy.preferredOutputUID = "default"
+        }
+        if copy.eqPresetID.isEmpty {
+            copy.eqPresetID = "flat"
+        }
+        return copy
     }
 
     public mutating func apply(preset: EQPreset) {
