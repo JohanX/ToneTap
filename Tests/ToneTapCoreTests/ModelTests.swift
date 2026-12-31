@@ -252,6 +252,12 @@ struct ModelTests {
         #expect(normal.percent == 60)
         #expect(StatusItemPresentation.make(volume: 0.6004, muted: false) == normal)
 
+        // First hardware volume step above zero (1/16) must display 6%, not 0%.
+        let firstStep = StatusItemPresentation.make(volume: 0.0625, muted: false)
+        #expect(firstStep.title == " 6%")
+        #expect(firstStep.percent == 6)
+        #expect(!firstStep.muted)
+
         let muted = StatusItemPresentation.make(volume: 0.604, muted: true)
         #expect(muted.title == " Muted")
         #expect(muted.symbolName == "speaker.slash.fill")

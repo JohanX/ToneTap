@@ -55,7 +55,7 @@ final class ToneTapAppDelegate: NSObject, NSApplicationDelegate {
         // opened. Closed/idle ToneTap therefore has no hidden view graph to
         // invalidate, and closing a panel releases its hosting view entirely.
         applyAppearance(popoverState.themeOverride)
-        updateStatusItem()
+        updateStatusItem(volume: engine.masterVolume, muted: engine.masterMuted)
         bindState()
         bindMediaKeys()
 
@@ -132,8 +132,11 @@ final class ToneTapAppDelegate: NSObject, NSApplicationDelegate {
     private func bindState() {
         engine.$masterVolume
             .combineLatest(engine.$masterMuted)
-            .sink { [weak self] _, _ in
-                self?.updateStatusItem()
+            .sink { [weak self] volume, muted in
+                // Use the emitted values: @Published sends in willSet, so reading
+                // engine.masterVolume/masterMuted synchronously here sees the
+                // previous state and leaves the status item one update behind.
+                self?.updateStatusItem(volume: volume, muted: muted)
             }
             .store(in: &cancellables)
 
@@ -251,11 +254,11 @@ final class ToneTapAppDelegate: NSObject, NSApplicationDelegate {
             .store(in: &cancellables)
     }
 
-    private func updateStatusItem() {
+    private func updateStatusItem(volume: Float, muted: Bool) {
         guard let button = statusItem?.button else { return }
         let presentation = StatusItemPresentation.make(
-            volume: engine.masterVolume,
-            muted: engine.masterMuted
+            volume: volume,
+            muted: muted
         )
         guard presentation != displayedStatusPresentation else { return }
         displayedStatusPresentation = presentation
