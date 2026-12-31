@@ -1,5 +1,21 @@
 import Foundation
 
+/// Generates collision-resistant custom preset IDs independent of display names
+/// and timestamps. Legacy `custom-<slug>-<timestamp>` IDs remain valid on load.
+public enum CustomPresetID {
+    public static let prefix = "custom-"
+
+    public static func make(existingIDs: Set<String> = [], uuid: UUID = UUID()) -> String {
+        let base = prefix + uuid.uuidString.lowercased()
+        guard existingIDs.contains(base) else { return base }
+        var suffix = 1
+        while existingIDs.contains("\(base)-\(suffix)") {
+            suffix += 1
+        }
+        return "\(base)-\(suffix)"
+    }
+}
+
 public struct EQPreset: Identifiable, Codable, Equatable, Sendable {
     public static let minimumHighPassHz: Float = 20.0
     public static let maximumHighPassHz: Float = 240.0

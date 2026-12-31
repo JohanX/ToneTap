@@ -128,9 +128,8 @@ extension AudioTapEngine {
             return "A preset with that name already exists."
         }
         let s = settings(for: app.bundleID)
-        let slug = trimmed.lowercased().replacingOccurrences(of: "[^a-z0-9]+", with: "-", options: .regularExpression)
         let preset = EQPreset(
-            id: "custom-\(slug)-\(Int(Date().timeIntervalSince1970))",
+            id: CustomPresetID.make(existingIDs: Set(allPresets.map(\.id))),
             name: trimmed,
             preampDB: s.preampDB,
             bandsDB: s.bandsDB,

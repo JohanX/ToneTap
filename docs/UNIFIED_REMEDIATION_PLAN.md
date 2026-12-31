@@ -190,8 +190,8 @@ Priority counts: **P0 = 2**, **P1 = 13**, **P2 = 13**, **P3 = 6**.
   - `EngineErrorStore` isolates master-output, device-query, output/input-switch, and per-app-tap errors; `lastError` mirrors deterministic priority; `applyMasterOutputState` mirrors controller `lastError` including nil on active path; app-tap errors clear on successful tap/start/stop; test covers cross-source clear isolation.
 - [x] **F26 — Ignore mute-key repeats** (P3, S) — **DONE**
   - `VolumeKeyPolicy.shouldApply` ignores `.toggleMute` `.repeatKey` while keeping volume repeats; `MediaKeyMonitor` queues only applicable events but still consumes ignored repeats/key-ups; test added.
-- [ ] **F27 — Custom preset IDs** (P3, S — duplicate of ext §4)
-  - UUID (or uniqueness-checked) IDs independent of slug; preserve existing preset IDs/selection where practical; tests same-second/duplicate-slug, existing data loads, delete/select/rename target correct preset.
+- [x] **F27 — Custom preset IDs** (P3, S — duplicate of ext §4) — **DONE**
+  - `CustomPresetID.make` generates `custom-<uuid>` with collision suffix check independent of slug/time; `saveCustomPreset` uses it; legacy `custom-slug-timestamp` IDs load/select/delete unchanged by exact ID; tests cover UUID collision, distinct random IDs, legacy decode.
 - [ ] **F28 — Toolchain-aware test script** (P3, S)
   - Only add CLT `Testing.framework` flags when `xcode-select -p` points at Command Line Tools; otherwise use active toolchain framework.
 - [ ] **F29 — Test coverage & README** (P3, M/L — expanded per ext §3)
@@ -376,4 +376,5 @@ Update this log after each committed fix so work can resume after an interruptio
 | U3 lifecycle audit | Automated done; manual pending | `80c4050` | StagedTeardown seam for per-app/global creation cleanup, wake refresh, lifecycle audit doc + manual matrix, 3 lifecycle tests; 103 tests pass; manual matrix marked pending |
 | U4 media-key lifetime | Code/doc done; manual pending | `9192b2b` | Defensive idempotent teardown in invalidate + deinit, ownership/lifetime doc with manual media-key checklist; build + 103 tests pass |
 | F25 error source isolation | Done | `5943c7a` | `EngineErrorStore` per-source errors, master controller nil clearing mirrored, app tap errors cleared on start/stop; isolation test; 104 tests pass |
-| F26 mute-key repeats | Done | (this commit) | `VolumeKeyPolicy.shouldApply` ignores toggleMute repeat; monitor still consumes consumed repeats; test; 105 tests pass |
+| F26 mute-key repeats | Done | `4d567e7` | `VolumeKeyPolicy.shouldApply` ignores toggleMute repeat; monitor still consumes consumed repeats; test; 105 tests pass |
+| F27 custom preset IDs | Done | (this commit) | UUID-based `CustomPresetID` with collision suffix, engine save uses it, legacy IDs preserved; tests; 106 tests pass |

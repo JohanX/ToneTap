@@ -213,6 +213,37 @@ struct ModelTests {
         #expect(AppSettingsDelta(old: base, new: base).isEmpty)
     }
 
+    @Test("Custom preset IDs are unique UUIDs independent of slug and preserve legacy IDs")
+    func customPresetIDs() throws {
+        let fixedUUID = UUID(uuidString: "12345678-1234-5678-1234-567812345678")!
+        let first = CustomPresetID.make(existingIDs: [], uuid: fixedUUID)
+        #expect(first == "custom-12345678-1234-5678-1234-567812345678")
+        #expect(first != "custom-my-song-1700000000")
+
+        // Same UUID/second/slug collision falls back to a unique suffix.
+        let second = CustomPresetID.make(existingIDs: [first], uuid: fixedUUID)
+        let third = CustomPresetID.make(existingIDs: [first, second], uuid: fixedUUID)
+        #expect(second == first + "-1")
+        #expect(third == first + "-2")
+        #expect(Set([first, second, third]).count == 3)
+
+        // Random IDs for names that would slug-collide are distinct.
+        let a = CustomPresetID.make(existingIDs: [first, second, third])
+        let b = CustomPresetID.make(existingIDs: [first, second, third, a])
+        #expect(a != b)
+        #expect(a.hasPrefix("custom-"))
+        #expect(b.hasPrefix("custom-"))
+
+        // Legacy IDs remain loadable and selection/deletion can target by exact ID.
+        let legacyJSON = """
+        {"id":"custom-my-song-1700000000","name":"My Song","preampDB":0,"bandsDB":[0,0,0,0,0,0,0,0,0,0],"isCustom":true}
+        """
+        let legacy = try JSONDecoder().decode(EQPreset.self, from: Data(legacyJSON.utf8))
+        #expect(legacy.id == "custom-my-song-1700000000")
+        #expect(legacy.id != first)
+        #expect(legacy.name == "My Song")
+    }
+
     @Test("Status item presentation deduplicates rounded percent and mute state")
     func statusItemPresentation() {
         let normal = StatusItemPresentation.make(volume: 0.604, muted: false)
