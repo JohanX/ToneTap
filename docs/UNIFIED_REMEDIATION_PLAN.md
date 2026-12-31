@@ -1,0 +1,339 @@
+# ToneTap — Unified Remediation Plan
+
+**Sources merged:**
+1. `docs/REVIEW_REPORT.md` — internal 4-agent review (performance, security, edge cases, explorer), 37 raw findings → 29 unique items `F1`–`F29`.
+2. `docs/ToneTap_DeepSeek_Review_and_Improvement_Plan.md` — external ChatGPT review, 9 workstreams (§2–§10) + process guidance (§11–§13).
+
+**Reconciliation baseline:** current checkout at commit `42861c1` (only the review docs are untracked). Re-verify each item against HEAD before changing code.
+**Result:** 29 existing unique items + 5 new items (`U1`–`U5`) = **34 unified backlog items**. No existing finding was invalidated; the external report adds depth in DSP layout validation, filter failure handling, lifecycle validation, input-event lifetime, and measurement discipline.
+
+---
+
+## 1. Execution Rules
+
+These combine the constraints from both reviews and apply to every task below.
+
+- **Verify first.** Trace each finding end-to-end in the current source; classify it as *Confirmed bug*, *Robustness risk*, *Enhancement*, or *Not applicable / already fixed* (with file + symbol evidence). Do not re-implement fixed items; add a regression test instead.
+- **No broad refactors.** Preserve the existing architecture unless a concrete defect requires changing it. Keep patches small and reviewable per item/group.
+- **Real-time safety is non-negotiable.** No allocation, blocking locks/waits, main-queue dispatch, file I/O, logging, or Swift runtime-heavy work added to the render callback. The existing try-lock/setup-swap discipline must be preserved.
+- **Preserve user data.** Persistence changes must be backward-compatible or include a safe migration; never overwrite unreadable data before migration/recovery succeeds.
+- **Evidence over claims.** Performance changes need before/after measurements (see `U5`); hardware-dependent behavior must be validated manually on macOS and never marked passed from unit tests alone.
+- **No secrets or fake signing.** Never commit credentials, certificates, or fake identities to scripts/repo.
+- **Tests accompany fixes.** Each fix adds/updates deterministic tests near the behavior it verifies, without weakening assertions to make failures pass.
+- **Required final deliverable** (after implementation): report sections A–G — verified findings, changes made, tests run (exact commands + counts), macOS manual validation still required, risks/deferred work, diff summary, recommended next step.
+
+---
+
+## 2. Reconciliation & Deduplication
+
+### External report mapping
+
+| External § | Topic | Disposition | Unified ID(s) | Notes from code check |
+|---|---|---|---|---|
+| §2 | Audio buffer-layout validation & channel mapping | **New** | `U1` | Existing tests cover stereo interleaved 1/1, non-interleaved 2-buffer, and input-offset skipping; no format validation, explicit layout policy, mismatched-layout, multichannel, or zero/nil-buffer handling. Robustness risk (needs real ASBD confirmation). |
+| §3 | EQ & high-pass DSP response tests | **Partial overlap → extended** | `F29` | Existing `EQResponseTests.matchesMeasuredDSP` already compares graph vs measured `EQProcessor` output at 40/120/1k/4k/8k Hz with representative bands + HPF, and `EQProcessorTests.eqBypassAndMagicBoostMatrix` checks 1 kHz band/preamp/Magic Boost/bypass. Remaining gaps: individual low/mid/high band boost/cut, band isolation, standalone HPF attenuation/passband via processor, enabled-flat, silence/non-finite, extreme settings, sample-rate matrix, unsupported layouts. |
+| §4 | Collision-resistant custom preset IDs | **Duplicate** | `F27` (= E9) | Same second-resolution slug+timestamp ID bug. External adds preservation/compat test requirements. |
+| §5 | Versioned & recoverable persistence | **Duplicate** | `F3` (= S2 + E4 + R9) | External adds: atomic/safe writes, preserve original payload until migration succeeds, diagnostics without logging payload contents, versioned schemas. |
+| §6 | Filter setup failure handling | **New** | `U2` | `vDSP_biquad_CreateSetup` returns optional; current `configure()` stores `nil` and still advances configured/applied state in callers. Robustness risk (allocation failure). |
+| §7 | CoreAudio tap lifecycle & device-transition validation | **Partial overlap → new validation workstream** | `U3` (overlaps `F5`, `F10`, `F18`, `F11`, `F12`, `F19`, `F1`) | Staged cleanup for create/aggregate/IOProc failures was verified healthy. Missing: ownership audit across sleep/wake, rapid toggles, exit-during-start, kill-during-teardown, device unplug/replug, and real-hardware validation matrix. |
+| §8 | Media-key event-tap lifetime | **New** | `U4` | `MediaKeyMonitor` passes `Unmanaged.passUnretained(self)` as tap `userInfo`. `ToneTapAppDelegate.applicationWillTerminate` calls `invalidate()` then nils the monitor, so the current teardown order looks safe, but there is no defensive deinit teardown and no test/verification of no-callback-after-teardown. Robustness hardening. |
+| §9 | Performance profiling (measure before optimizing) | **New process gate** | `U5` | Applies to `F2`, `F15`–`F24`. No optimization accepted without before/after measurements; correctness-only part of `F15` (Magic Boost parity) is mandatory regardless. |
+| §10 | Packaging & release hardening | **Partial overlap → extended** | `F4` (+ release docs subtask) | `F4` already covers `--options runtime`. External adds: entitlements audit, reproducible artifacts, documented Developer ID + notarization workflow, no committed credentials. |
+| §11 | Cross-cutting code-quality expectations | **Process** | §1 / §6 | Adopted as execution/review criteria. |
+| §12 | Required final report (A–G) | **Process deliverable** | §6 | Adopted verbatim as completion format. |
+| §13 | Suggested execution strategy | **Process** | §4 phases | Integrated below (recon → DSP/format validation → fixes → profile → lifecycle/manual validation → final report). |
+
+**Resulting counts:** 29 `F` items + 5 `U` items = 34. External report gave 2 pure duplicates, 3 partial overlaps (2 extended, 1 producing extended validation work), and 5 genuinely new items.
+
+---
+
+## 3. Unified Backlog (34 items)
+
+| ID | Priority | Effort | Title | Source | Phase |
+|---|---|---|---|---|---:|
+| F1 | P0 | M | Neutralize hardware volume/mute in software-volume mode | E1 | 1 |
+| F2 | P0 | M | Cache HUD menu-bar anchor; stop AX tree walk per key event | P1 | 1 |
+| F14 | P1 | S | HUD safe AX casts / screen fallback / private-selector containment | S3 + R11 | 1 |
+| F4 | P1 | S(+M) | Hardened runtime signing + release hardening docs | S1 + ext §10 | 1 (+4 docs) |
+| F13 | P1 | S | Enforce 2× volume ceiling when overdrive disabled (engine-level) | R6 | 1 |
+| F6 | P1 | S/M | Preset/Flat high-pass state consistency | R2 + E10 | 1 |
+| F7 | P1 | S | Side drawer when selected app exits | R3 + E11 | 1 |
+| F11 | P1 | S/M | Retry required global software tap after permission grant/refresh | E5 | 1 |
+| U1 | P1 | M/L | Validate audio buffer formats/layouts; explicit channel mapping | ext §2 | 2 |
+| U2 | P2 | M | Filter setup failure handling (no false "applied", keep last valid) | ext §6 | 2 |
+| F5 | P1 | M | Restart/reconfigure taps on output sample-rate change | E3 + R1 | 2 |
+| F3 | P1 | M | Persistence validation, entry-wise decode, versioning, recovery | S2 + E4 + R9 + ext §5 | 2 |
+| F8 | P1 | M | Unify input volume read/write fallback; fix input mute handling | R4 + E12 | 2 |
+| F9 | P1 | S/M | Make `pid.<pid>` fallback settings ephemeral/pruned | R5 | 2 |
+| F10 | P1 | M | Process liveness from fresh live map (PID-reuse fix + drop HAL queries) | E7 + P3 | 2 |
+| F12 | P1 | S | Hardware listener planning aware of device UID reuse | E2 | 2 |
+| F19 | P2 | S | Retry failed hardware listener installation | E8 | 2 |
+| F18 | P2 | S | Handle empty/failed device query without stale state | E14 | 2 |
+| U5 | P2 | M | Profiling gate: baseline + before/after metrics for perf work | ext §9 | 3 (baseline in 0) |
+| F15 | P2 | M | Cache/optimize EQ curve; include Magic Boost in response | P2 + E13 | 3 |
+| F16 | P2 | M | Per-row meter invalidation | P4 | 3 |
+| F17 | P2 | M/L | Real-time callback hot-path optimization | P5 | 3 |
+| F20 | P2 | S | Status item update dedupe/caching | P6 | 3 |
+| F21 | P2 | S | Lazy HUD controller creation | P7 | 3 |
+| F22 | P2 | M | Persistence dirty-key/debounce efficiency | P8 | 3 |
+| F23 | P2 | S | Poll signature structs + AppKit lookup order | P9 | 3 |
+| F24 | P2 | S | Avoid full device re-probe on default-output change | P10 | 3 |
+| U3 | P2 | M | CoreAudio lifecycle audit + manual device-transition matrix | ext §7 | 4 |
+| U4 | P3 | S | Media-key event-tap lifetime verification/hardening | ext §8 | 4 |
+| F25 | P3 | S | Fix stale/cross-cleared `lastError` | R8 + E6 | 4 |
+| F26 | P3 | S | Ignore mute-key repeat events | R7 | 4 |
+| F27 | P3 | S | Collision-resistant custom preset IDs (UUID + compat) | E9 + ext §4 | 4 |
+| F28 | P3 | S | Toolchain-aware `Scripts/test.sh` | R12 | 4 |
+| F29 | P3 | M/L | Close test gaps (incl. expanded DSP/HPF matrix) + README fixes | R10 + ext §3 | 4 |
+
+Priority counts: **P0 = 2**, **P1 = 13**, **P2 = 13**, **P3 = 6**.
+
+---
+
+## 4. Phased Remediation Plan
+
+### Phase 0 — Reconnaissance & baseline (before edits)
+
+- [ ] **0.1 Repo state:** record branch/commit, macOS/Swift versions, build config, test target discovery. Run existing tests (`Scripts/test.sh`; if toolchain mixing breaks it, apply `F28` early). Record exact command and pass/fail counts.
+- [ ] **0.2 Re-verify findings:** walk `F1`–`F29` and `U1`–`U5` against current code; mark each Confirmed bug / Robustness risk / Enhancement / Already fixed with file+symbol evidence.
+- [ ] **0.3 Audio format inventory (feeds `U1`):** inspect actual ASBD/stream formats for per-app tap input buffers, global tap input, and aggregate output(s) on macOS — sample format/ID, sample rate, channels, interleaved flag, bytes/frame, buffer counts, input-buffer offset cases. Document supported layouts explicitly.
+- [ ] **0.4 Baseline profiling (starts `U5`):** capture pre-change metrics per §5 `U5` (main-thread responsiveness with many audio apps, refresh durations, refresh requests vs executions, idle/1-tap/multi-tap CPU, callback deadline/missed-cycle counters where available, UI open/closed CPU, slider-drag CPU, global-tap recreation cost, memory across repeated start/stop cycles).
+- [ ] **0.5 Dependency check:** confirm ordering in §4.5 still matches the code (e.g., persistence schema work before preset-ID migration).
+
+**Phase 0 exit:** short verification note + baseline metrics saved in the working notes/PR description.
+
+---
+
+### Phase 1 — Critical fixes & immediate hardening (target 2–3 days)
+
+- [ ] **F1 — Hardware normalization in software-volume mode** (P0, M)
+  - In `MasterOutputPolicy` / `AudioTapEngine+Volume`, when entering `.softwareVolume` (balance threshold, Force software, hardware-write fallback), normalize hardware volume to `1.0` and unmute via the device's mute mechanism; handle partial hardware-write failures the same way; optionally preserve/restore prior hardware state on return to `.hardwareVolume`.
+  - Tests: controller transitions + partial-failure fallback; manual smoke on a hardware-volume device (hardware 50% → enable balance/force software → no double attenuation; hardware mute → software unmute audible).
+- [ ] **F2 — HUD anchor caching / key-repeat coalescing** (P0, M)
+  - Cache sound/Control Center anchor X per screen, invalidate on screen parameter change; reposition only when hidden or anchor invalid; coalesce repeated key events before `show()`.
+  - Tests/manual: hold volume key — HUD stays smooth; no AX IPC storm (profile in `U5`).
+- [ ] **F14 — HUD hardening** (P1, S — same file as F2, do together)
+  - Replace `as! AXUIElement`/`as! AXValue` with guarded casts; optional Control Center path verification; eliminate `NSScreen.screens[0]` force-index; keep private glass styling optional/graceful.
+- [ ] **F4 — Hardened runtime signing** (P1, S)
+  - `build-app.sh`: `codesign --force --options runtime --sign - --timestamp=none "$APP_DIR"`. Do not add `disable-library-validation`. Verify with `codesign -dv --verbose=4`. Release-distribution/notarization documentation tracked in Phase 4.
+- [ ] **F13 — Engine-level overdrive clamp** (P1, S)
+  - When `overdriveEnabled == false`, clamp `volume` to `2.0` and report as gain change (not metadata-only); apply on load too. Test via engine/updateSettings path.
+- [ ] **F6 — Preset/Flat HPF consistency** (P1, S/M)
+  - Add `highPassHz` to `EQPreset` (decode default `20` for backward compatibility), persist/save/apply it; ensure Flat resets HPF; align `resetAppEQ` enabled-state semantics with `applyPreset`.
+- [ ] **F7 — Side drawer when selected app exits** (P1, S)
+  - On `runningApps` update, reset stale `.app(bundleID)` drawer (or show explicit fallback with close button) and call `syncSidePanelVisibilityAndFrame()`; resync frame on content height changes.
+- [ ] **F11 — Retry required global software tap** (P1, S/M)
+  - Refresh button, reconciliation, and (optionally with backoff) polling retry `applyMasterOutputState()` when software volume is required and `globalTapHandle == nil`.
+
+**Phase 1 exit criteria:** audio correct across hardware↔software transitions; HUD smooth under held volume keys; no AX force-cast traps; hardened runtime flag present; overdrive clamp holds through engine API; Flat clears HPF; quitting selected app closes drawer; permission-grant + Refresh recovers software volume.
+
+---
+
+### Phase 2 — Audio engine, persistence & state robustness (target 5–7 days)
+
+- [ ] **U1 — Buffer layout/format validation & explicit channel mapping** (P1, M/L — new, external §2)
+  - See detailed spec in §5.1. Must land with format-inventory results from Phase 0. No added work in render callback beyond predictable validation/fallback.
+- [ ] **U2 — Filter setup failure handling** (P2, M — new, external §6)
+  - See §5.2. Ensure `configure()` cannot mark failed setups as applied; retain last valid filter; return/report status; add test seam for setup allocation failure.
+- [ ] **F5 — Sample-rate change reconciliation** (P1, M)
+  - Store applied sample rate in `ActiveTapHandle`; include in reconciliation action (`.restart` or coefficient rebuild); observe `kAudioDevicePropertyNominalSampleRate` for active targets; test unchanged UID/process set with changed rate.
+- [ ] **F3 — Persistence hardening & recovery** (P1, M — expanded per external §5)
+  - See §5.3. Validate/clamp ranges (finite checks, 10 bands, master/app/preset/HPF/pan bounds); decode collections entry-by-entry; add schema version + custom `Decodable` defaults; log failure category without payloads; preserve/back up unreadable data until recovery succeeds; safe/atomic writes; guard `Int` formatting sinks.
+- [ ] **F8 — Input volume/mute sync unification** (P1, M)
+  - Shared read/write helper with main→element-1 fallback; use hardware mute when available; never clobber stored `inputVolume` with 0 while muted; surface device-switch failures; persist input state if intended.
+- [ ] **F9 — Ephemeral `pid.*` settings cleanup** (P1, S/M)
+  - Stop persisting or prune `pid.*` fallback keys when process disappears; keep dictionary bounded; test exit + PID reuse.
+- [ ] **F10 — Live process map for liveness + poll query removal** (P1, M)
+  - Reuse `queryAudioProcessObjects()` map (`objectID → pid`) for resolution; validate expected app PID(s), fixing PID-reuse acceptance; eliminate per-candidate HAL liveness queries in 2 s poll.
+- [ ] **F12 + F19 — Hardware listener planner identity + install retry** (P1/P2, S — one pass)
+  - Include full target identity (device UID) in planner diff or listener identity so object-ID reuse forces teardown/re-registration; only commit key as active on successful `AudioObjectAddPropertyListenerBlock`, or track desired vs installed and retry; tests for same objectID/new UID and simulated install failure.
+- [ ] **F18 — Device refresh empty/failure handling** (P2, S)
+  - Treat `dataSize == 0` as empty list and reconcile; on query error log/surface and clear/reconcile stale state; test removal of last output device.
+- [ ] **F14 follow-up / scheduler:** if Phase 1 deferred any HUD item, close here; coordinate `F2`/`F14`/`F21` edits to avoid conflicts.
+
+**Phase 2 exit criteria:** malformed preferences never crash and recover valid entries; format/layout matrix and filter-failure tests pass; sample-rate switch keeps EQ/HPF centered; hardware listeners survive UID/ID reuse and install failures; process exit prunes state; no PID-reuse stale tap acceptance; permission/refresh and device-empty paths verified.
+
+---
+
+### Phase 3 — Performance & UI polish (target 4–6 days; gated by `U5`)
+
+- [ ] **U5 — Profiling gate & before/after measurement** (P2, M — new, external §9)
+  - Finish baseline from Phase 0 if not done; define thresholds with maintainer; require before/after numbers for every item below; if an item shows negligible measured impact, defer/drop the optimization part (except mandatory correctness parts). See §5.5 for metric list.
+- [ ] **F15 — EQ curve caching/optimization + Magic Boost parity** (P2, M)
+  - Mandatory: add `magicBoost` to `EQResponse.responseDB`/`responseCurveDB` (boost active in bypass and enabled; preamp only when enabled) and pass from `EqCurveCanvas`; tests for bypass+boost/enabled+boost. Performance (measured): cache curve in `@State`/Equatable child, recompute only on DSP inputs; hoist trig out of section loop.
+- [ ] **F16 — Per-row meter observables** (P2, M)
+  - Per-bundleID row model/published value; only changed rows publish. Measure UI CPU while panel open with multiple apps.
+- [ ] **F17 — Real-time callback hot path** (P2, M/L)
+  - Coordinate with `U1` layouts. Remove redundant `memset` on fully-written paths; `vDSP_maxmgv` peak + skip limiter loop below threshold; vectorize limiter on over-threshold tail; prebuild flat `UnsafeMutablePointer` setup/delay tables in `configure()`. Validate RT safety (no alloc/locks/logging) + callback timing/missed cycles via Instruments. Drop/defer micro-optimizations if measured negligible.
+- [ ] **F20 — Status item dedupe/caching** (P2, S)
+  - Cache symbol images, drop redundant `receive(on:)`, deduplicate `(muted, rounded percent)`.
+- [ ] **F21 — Lazy HUD creation** (P2, S)
+  - Instantiate `VolumeHUDController` on first show/software-volume activation; safely handle nil HUD in actions.
+- [ ] **F22 — Persistence write efficiency** (P2, M)
+  - Dirty-key tracking; avoid double write on `saveCustomPreset`; flush only when pending; reuse single debounce task/timer. Coordinate with `F3` load/save structure.
+- [ ] **F23 — Poll allocations/lookups** (P2, S)
+  - Struct signature instead of interpolated strings; check `proc.bundleID` in `byBundle` before `NSRunningApplication` lookup; precompute pinned/tapped flags before sorting.
+- [ ] **F24 — Default-device change device probing** (P2, S)
+  - Avoid full capability re-probe on default change (update default flags from cache or cache capabilities until device list property changes).
+
+**Phase 3 exit criteria:** each perf item has before/after evidence; EQ graph reflects Magic Boost and updates only on DSP change; meters update per-row; RT callback has no common-case per-sample Swift limiter loop and no RT-safety regressions; UI drag/refresh idle CPU improved or unchanged (no regressions accepted without data).
+
+---
+
+### Phase 4 — Lifecycle validation, cleanup, tooling & tests (target 3–5 days)
+
+- [ ] **U3 — CoreAudio lifecycle audit + manual device-transition matrix** (P2, M — new, external §7)
+  - See §5.4. Trace ownership/exactly-once teardown and races across device removal/re-add, default changes, app exit/restart, sample-rate change, sleep/wake, rapid toggle, exit-during-start, app termination. Add test seams where practical; run the real-macOS matrix and mark hardware-dependent items separately.
+- [ ] **U4 — Media-key event-tap lifetime verification/hardening** (P3, S — new, external §8)
+  - See §5.5. Verify/guarantee no callback after teardown/dealloc; add defensive deinit/idempotent invalidation if needed; confirm unrelated events pass through; exercise start/stop cycles and mode switches.
+- [ ] **F25 — Stale/cross-cleared `lastError`** (P3, S)
+  - Per-source error state or mirror controller `lastError` including nil on active master path; clear app-tap error when tap stops.
+- [ ] **F26 — Ignore mute-key repeats** (P3, S)
+  - Skip action on `.repeatKey` for `.toggleMute`, still consume event.
+- [ ] **F27 — Custom preset IDs** (P3, S — duplicate of ext §4)
+  - UUID (or uniqueness-checked) IDs independent of slug; preserve existing preset IDs/selection where practical; tests same-second/duplicate-slug, existing data loads, delete/select/rename target correct preset.
+- [ ] **F28 — Toolchain-aware test script** (P3, S)
+  - Only add CLT `Testing.framework` flags when `xcode-select -p` points at Command Line Tools; otherwise use active toolchain framework.
+- [ ] **F29 — Test coverage & README** (P3, M/L — expanded per ext §3)
+  - See §5.6 for DSP/HPF test matrix plus remaining engine/persistence/UI gaps; update README coverage claim.
+- [ ] **F4 release hardening follow-through** (P3, docs)
+  - Document Developer ID signing + notarization/stapling workflow if distributed; audit entitlements minimality; confirm reproducible artifact steps; ensure no credentials in repo/scripts. Keep local ad-hoc dev flow easy.
+
+**Phase 4 exit criteria:** lifecycle matrix executed with results recorded (including failures as tasks); media-key lifetime invariant documented/tested; low-priority bugs fixed; `Scripts/test.sh` robust on Xcode + CLT-only installs; full test suite passes; README accurate; final report A–G produced.
+
+---
+
+### 4.5 Dependencies & Grouping
+
+- **Persistence cluster:** `F3` ↔ `F6` ↔ `F27` ↔ `F9` ↔ `F22` ↔ `F13` (load validation). Land `F3`'s decode/versioning foundation before ID/preset migrations and dirty-key writes.
+- **HUD cluster:** `F2` + `F14` + `F21` (same files; coordinate edits).
+- **Tap reconciliation cluster:** `F5` + `F10` + `F11` (+ `F1` mode transitions).
+- **Hardware observation cluster:** `F12` + `F19`.
+- **DSP cluster:** `U1` + `U2` + `F17` (all touch `EQProcessor`; land `U1` layout policy before callback optimization).
+- **Validation cluster:** `U3` depends on `F1`, `F5`, `F7`, `F10`, `F11`, `F12`, `F18`, `F19`; `F29` runs continuously as tests are added per item, with final sweep at end.
+- **Measurement gate:** `U5` baseline informs `F2`, `F10`, `F15`–`F24`; performance acceptance requires data.
+
+---
+
+## 5. Detailed Specs for New & Expanded Items
+
+### 5.1 `U1` — Audio buffer-layout / format validation and channel mapping (P1, M/L)
+
+**Concern:** `EQProcessor.process` special-cases 1 input / 1 output (stereo interleaved) and otherwise pairs input/output buffers by index up to `min(inCount, outCount)` treating each as mono. This is safe from buffer overruns (`min` byte sizes + output zeroing) but does not validate that input/output layouts are compatible. Mismatched layouts (e.g., interleaved stereo in → 2 non-interleaved out, or vice versa), multichannel, unsupported sample formats, or different channel counts can produce wrong channel mapping or silent dropped channels without any signal.
+
+**Required work:**
+1. Use Phase 0 format inventory to document supported formats (ASBD: linear PCM float32, mono/stereo, interleaved or non-interleaved as actually produced by Tap + Aggregate configuration, expected buffer counts, sample-rate handling).
+2. Validate stream formats before processing/callback (where format is discoverable at setup: e.g., tap/aggregate stream format properties; at minimum validate buffer geometry defensively in `process`). Store the negotiated layout description for the processor.
+3. Make channel mapping explicit. Do not assume buffer index equals logical channel when layouts differ. Define behavior for supported layouts and a deliberate fallback for unsupported ones (e.g., safe zero/silence or documented controllable bypass) that never partially processes without a defined output.
+4. Ensure every output buffer is initialized/written per fallback policy even on early returns (keep the zero-init behavior for unwritten regions).
+5. Validate frame counts and byte sizes before reads/writes; respect sample format width and buffer capacity; handle null `mData`, zero-length buffers, mismatched buffer counts, and offsets.
+6. No allocation, blocking, logging, or UI work added inside the render callback.
+7. Test matrix (deterministic, no hardware): mono non-interleaved; stereo interleaved; stereo non-interleaved; multichannel if supported; zero frames/empty buffers; missing/mismatched buffers; different in/out buffer counts (both directions); in-place processing if supported; non-zero `inputBufferOffset`; unsupported format/layout; left-only/right-only signals to detect swaps/duplication; verify every output region initialized.
+
+**Acceptance:** supported layouts enumerated and tested; unsupported layouts cannot cause OOB access, undefined output, or silent partial channel processing; mapping documented; existing pass-through/gain/balance/limiter/layout tests still pass; no RT safety regression.
+
+### 5.2 `U2` — Filter setup failure handling (P2, M)
+
+**Concern (verified in `EQProcessor.configure`):** `vDSP_biquad_CreateSetup` returns optional. Current code replaces old setups with possibly-nil new setups, increments allocation count only when non-nil, and unconditionally updates `configuredBandsDB`, `configuredHighPassHz`, `eqEnabled`, `hpfEnabled`; callers then set `appliedDSP = desiredDSP`. A failed allocation can silently drop a band/HPF while UI/engine treats the configuration as applied, and the old valid setup was destroyed.
+
+**Required work:**
+1. Trace creation/replacement/locking/destruction. Treat `configure` as successful only if all required new setups were created.
+2. On failure (any band L/R or HPF L/R), keep the previously valid filter state usable; destroy only setups replaced successfully; avoid applying half a band/HPF.
+3. Do not advance configured/applied state on failure; return a result/status so `AudioTapEngine` (`appliedDSP`) knows the desired configuration is not actually applied (so reconciliation retries later).
+4. Log diagnostic outside the RT callback; define bounded retry policy (next config/reconciliation pass, no unbounded loop).
+5. Keep old filter state alive until safe to free (existing lock/unlock discipline).
+6. Tests with narrow injectable setup-creation seam simulating failure: existing filter retained; partial L/R failure doesn't apply half; failed config not marked applied; later valid update recovers; old resources released exactly once; no blocking in callback.
+
+**Acceptance:** failed setup can never masquerade as success; last valid audio config remains deterministic; recovery works after transient failure; RT safety preserved.
+
+### 5.3 `F3` — Persistence expansion (from external §5)
+
+Merge into the existing `F3` spec:
+- Schema versioning + explicit migration for older payloads (and compatibility boundary documentation if any older version unsupported).
+- Decode independent records entry-by-entry where practical (one malformed preset/app setting must not destroy all valid ones).
+- Preserve original stored payload until migration/recovery succeeds (backup/don't overwrite on failure); note UserDefaults writes are atomic per key, but failure/migration behavior still needs explicit handling and no destructive overwrite.
+- Diagnostics: log failure category + schema/version info, never full settings payloads or sensitive user data.
+- Validation/clamping ranges from `REVIEW_REPORT` F3 remain required (finite checks, ranges, 10 finite bands, etc.).
+- Tests: current schema loads; older schema migrates; missing optional uses intended default; unknown enum handled safely; one malformed preset preserves valid presets; fully invalid payload controlled fallback + diagnostic; failed migration doesn't overwrite original; save→load round-trip; existing custom presets and force-software overrides survive upgrade.
+
+### 5.4 `U3` — CoreAudio lifecycle audit & manual matrix (P2, M)
+
+**Scope:** tap/aggregate/IOProc creation & teardown, global + per-app taps, listener registration, device refresh, sleep/wake, event ordering. Existing cleanup was verified for basic staged failures; this workstream proves the remaining transitions.
+
+**Required work:**
+1. Enumerate every state transition and ownership rule: tap OK/aggregate fail; aggregate OK/IOProc fail; start fail; source process exits mid-creation; output device disappears during playback; default output changes during playback; sample-rate/channel configuration change; sleep/wake; rapid start/stop; exit during teardown; app termination during teardown; multiple app taps + global tap simultaneously. (Cross-reference fixes `F1`, `F5`, `F10`, `F11`, `F12`, `F18`, `F19`.)
+2. Confirm each CoreAudio resource has clear owner + exactly-once teardown; callbacks cannot access state after destruction; no contradictions in `activeTaps`/`globalTapHandle`/`activeTapCount`.
+3. Add test seams around CoreAudio calls (where practical) to test failure ordering/cleanup without hardware; don't claim unit tests prove hardware behavior.
+4. Run manual macOS matrix and record results; any failure becomes a new tracked task:
+
+| Scenario | Expected |
+|---|---|
+| Disconnect current output device | No permanent silence, stale active state, or leaked tap |
+| Reconnect output device | Audio recovers or clear actionable error state |
+| Change default output device | Routing/volume update consistently |
+| Kill target app | Tap + state cleaned up |
+| Restart target app | New process discovered and tappable |
+| Sleep/wake Mac | Taps/listeners recover or fail visibly and safely |
+| Change sample rate | Coefficients/format state refreshed (F5) |
+| Rapidly toggle taps | No duplicate resources or stuck lifecycle state |
+| Start/stop several taps | Global audio stable; no unexplained mute/crash |
+| Revoke/regrant audio permission → Refresh | Software tap retries/recover (F11) |
+
+**Acceptance:** ownership/teardown rules documented; repeated/overlapping lifecycle requests can't leak or leave contradictory state; device/process disappearance explicit; unverified hardware behavior documented as such.
+
+### 5.5 `U4` (event-tap lifetime) and `U5` (profiling metrics)
+
+**U4 — Media-key event-tap lifetime (P3, S):**
+- Trace tap creation, enable/disable, invalidate, run-loop source removal, monitor release. Establish ownership of callback context (`Unmanaged.passUnretained(self)`).
+- Ensure teardown prevents further callbacks before owner dealloc; `applicationWillTerminate` currently calls `invalidate()` then nils monitor — preserve/verify that order; consider defensive `deinit` teardown or retain-through-tap-lifetime strategy and document invariant.
+- Confirm unrelated keyboard/media events pass through unchanged; callback does minimal work; confirm no recursion/double-apply when switching hardware/software volume paths.
+- Validation: repeated start/stop, stop while events delivered, dealloc immediately after stop, mode switches, unrelated events unaffected.
+
+**U5 — Profiling gate (P2, M):**
+- Metrics to collect (baseline in Phase 0, after in Phase 3): main-thread responsiveness with many audio processes; duration of process discovery/refresh phases; refresh requests vs executions in bursts; CPU idle / one tap / several taps; callback execution time + missed-cycle/deadline behavior (Instruments/CoreAudio diagnostics); UI open vs closed CPU; rapid EQ slider drag CPU/behavior; global tap recreation cost on exclusion change; memory growth across repeated start/stop cycles.
+- Every performance task (`F2`, `F10`, `F15`–`F24`) must report before/after numbers or be deferred; no RT-safety regression; correctness is never traded for speed. `F15` Magic Boost curve parity is mandatory regardless of measurements.
+
+### 5.6 `F29` — Expanded test matrix (from external §3 + existing gaps)
+
+**Already covered (verified):**
+- `EQResponseTests.matchesMeasuredDSP`: graph vs measured `EQProcessor` response at 40, 120, 1k, 4k, 8k Hz with representative multi-band + HPF config, 48 kHz.
+- `EQResponseTests.edgeCasesAndSampleRates`: HPF/band response across 44.1/48/96 kHz (graph math), extremes finite.
+- `EQProcessorTests.eqBypassAndMagicBoostMatrix`: 1 kHz band + preamp ± Magic Boost, bypass, gain/balance; limiter and layout parity (stereo interleaved/non-interleaved); concurrent parameter stress checks finite/bounded output.
+
+**Add (deterministic signal tests; use RMS/amplitude, exclude transients, suitable tolerances):**
+- Low-band boost, mid-band cut, high-band boost measured through `EQProcessor` (each direction + approximate magnitude).
+- Band isolation: sine well outside selected band matches expected Q/design.
+- Standalone high-pass via processor: strong attenuation below cutoff, passband preserved; above-cutoff near-unity.
+- Flat EQ enabled (all gains 0, preamp 0, HPF off) approximately flat.
+- Bypass + Magic Boost matrix (cross-check `F15` graph parity).
+- Silence input → no NaN/infinity/unexpected signal; extreme allowed settings + supported sample rates → finite, bounded, stable synthesis.
+- Layout matrix from `U1`.
+- Engine/state tests: persistence validation/migration/corrupt/legacy; preset IDs + HPF round-trip; overdrive clamp via engine API; input read/write fallback + mute; error clearing; sample-rate restart; PID-reuse liveness; hardware normalization/fallback; listener UID reuse/install retry; refresh-after-permission (seam); side-panel/UI edge cases where testable.
+- Update `README.md` coverage wording to match actual tests.
+
+---
+
+## 6. Verification & Reporting
+
+**Automated commands (record exact output):**
+- `Scripts/test.sh` (or `swift test` if `F28` not yet applied) after each phase; capture pass/fail counts.
+- `./build-app.sh`; `codesign -dv --verbose=4 build/ToneTap.app` shows `runtime` flag; `codesign --verify --deep --strict`.
+- Manual smoke matrix: `REVIEW_REPORT.md` §5 ten-point list + `U3` lifecycle matrix table above (deduplicated where overlapping).
+
+**Completion report (required sections):**
+- **A. Verified findings:** classification (confirmed/robustness/enhancement/not applicable) per `F1`–`F29`, `U1`–`U5`, with files/symbols and reasoning.
+- **B. Changes made:** substantive changes, reasons, compatibility/migration implications.
+- **C. Tests:** exact commands, pass/fail counts, anything not run and why. Never claim unexecuted tests passed.
+- **D. macOS manual validation still required:** hardware/device scenarios not run; distinguish Mac-generic vs specific-hardware tests.
+- **E. Risks and deferred work:** unresolved issues, assumptions, intentionally not changed; perf items dropped/deferred per `U5` measurements.
+- **F. Diff summary:** changed files, concise patch summary, migrations introduced.
+- **G. Recommended next step:** single highest-value next engineering task based on actual results, not this plan's ordering.
+
+---
+
+## 7. Traceability Index
+
+- Full evidence/remediation for `F1`–`F29`: `docs/REVIEW_REPORT.md` §3 (and checkbox list in `docs/REVIEW_TODO.md`).
+- Original external review text: `docs/ToneTap_DeepSeek_Review_and_Improvement_Plan.md`.
+- Raw-ID dedupe map for internal report (`E/P/S/R` → `F#`): `docs/REVIEW_REPORT.md` §7.
+- External-to-unified mapping: this file §2.
