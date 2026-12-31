@@ -106,7 +106,7 @@ Priority counts: **P0 = 2**, **P1 = 13**, **P2 = 13**, **P3 = 6**.
 
 ### Phase 1 — Critical fixes & immediate hardening (target 2–3 days)
 
-- [ ] **F1 — Hardware normalization in software-volume mode** (P0, M)
+- [x] **F1 — Hardware normalization in software-volume mode** (P0, M) — **DONE**
   - In `MasterOutputPolicy` / `AudioTapEngine+Volume`, when entering `.softwareVolume` (balance threshold, Force software, hardware-write fallback), normalize hardware volume to `1.0` and unmute via the device's mute mechanism; handle partial hardware-write failures the same way; optionally preserve/restore prior hardware state on return to `.hardwareVolume`.
   - Tests: controller transitions + partial-failure fallback; manual smoke on a hardware-volume device (hardware 50% → enable balance/force software → no double attenuation; hardware mute → software unmute audible).
 - [ ] **F2 — HUD anchor caching / key-repeat coalescing** (P0, M)
@@ -337,3 +337,14 @@ Merge into the existing `F3` spec:
 - Original external review text: `docs/ToneTap_DeepSeek_Review_and_Improvement_Plan.md`.
 - Raw-ID dedupe map for internal report (`E/P/S/R` → `F#`): `docs/REVIEW_REPORT.md` §7.
 - External-to-unified mapping: this file §2.
+
+---
+
+## 8. Progress Log
+
+Update this log after each committed fix so work can resume after an interruption.
+
+| Item | Status | Commit | Notes |
+|---|---|---|---|
+| Phase 0 baseline | Done | — | 64 tests passing on `42861c1`; docs committed in `c50492e` |
+| F1 hardware normalization | Done | (this commit) | Neutralize hardware once tap active; tests added; 66 tests pass |

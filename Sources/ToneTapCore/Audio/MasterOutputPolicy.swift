@@ -136,6 +136,10 @@ public final class MasterOutputController {
     /// keep using the running software tap instead of retrying/thrashing the tap.
     private var hardwareFallbackUID: String?
     private var lastDeviceUID: String?
+    /// Device UID whose hardware attenuation has already been neutralized for the
+    /// current software-volume session. Reset whenever we leave software mode or
+    /// change devices so returning to hardware mode can write the real state again.
+    private var hardwareNeutralizedUID: String?
 
     public init(
         startTap: @escaping @MainActor (OutputAudioDevice) throws -> Void,
@@ -160,6 +164,7 @@ public final class MasterOutputController {
     ) {
         if device?.uid != lastDeviceUID {
             hardwareFallbackUID = nil
+            hardwareNeutralizedUID = nil
             lastDeviceUID = device?.uid
         }
 
@@ -181,6 +186,7 @@ public final class MasterOutputController {
         case .hardwareVolume:
             stopSoftwareTapIfRunning()
             softwareVolumeActive = false
+            hardwareNeutralizedUID = nil
             let writeState = HardwareOutputWriteState(
                 volume: masterVolume,
                 muted: masterMuted,
@@ -200,6 +206,7 @@ public final class MasterOutputController {
                     masterMuted: masterMuted,
                     masterBalance: masterBalance
                 )
+                neutralizeHardwareIfNeeded(on: device)
             }
 
         case .softwareVolume:
@@ -210,12 +217,30 @@ public final class MasterOutputController {
                 masterMuted: masterMuted,
                 masterBalance: masterBalance
             )
+            neutralizeHardwareIfNeeded(on: device)
 
         case .noDevice:
             activeAction = .noDevice
             stopSoftwareTapIfRunning()
             softwareVolumeActive = false
         }
+    }
+
+    /// Once the software tap is actually running it supplies all master
+    /// attenuation. Any hardware volume/mute left over from hardware mode would be
+    /// applied a second time (or silence output), so reset hardware to unity and
+    /// unmuted. Only done when the tap is active and only once per device/software
+    /// session; tap failures leave the hardware state untouched.
+    private func neutralizeHardwareIfNeeded(on device: OutputAudioDevice) {
+        guard softwareVolumeActive, device.hasHardwareVolume else { return }
+        guard hardwareNeutralizedUID != device.uid else { return }
+        let state = HardwareOutputWriteState(
+            volume: 1.0,
+            muted: false,
+            usesHardwareMute: device.hardwareMuteElement != nil
+        )
+        _ = writeHardwareState(state, device)
+        hardwareNeutralizedUID = device.uid
     }
 
     private func ensureSoftwareTap(

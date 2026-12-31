@@ -209,6 +209,77 @@ struct MasterOutputPolicyTests {
         #expect(fake.tapUpdates.last?.balance == 0.4)
         #expect(fake.controller.softwareVolumeActive)
         #expect(fake.controller.activeAction == .softwareVolume)
+        // Hardware attenuation left at 0.8 from hardware mode must be reset to
+        // unity/unmuted now that the software tap supplies the attenuation.
+        #expect(fake.hardwareWrites.count == 2)
+        #expect(fake.hardwareWrites.last?.state.volume == 1.0)
+        #expect(fake.hardwareWrites.last?.state.muted == false)
+        #expect(fake.hardwareWrites.last?.state.usesHardwareMute == true)
+    }
+
+    @Test("Entering software mode once resets hardware volume and mute to unity")
+    @MainActor
+    func softwareModeNeutralizesHardwareOnce() {
+        let fake = MasterOutputFake()
+        let device = makeOutputDevice(
+            uid: "built-in",
+            mechanisms: [.virtualMain],
+            muteElement: kAudioObjectPropertyElementMain
+        )
+
+        // Hardware mode writes the requested muted state.
+        fake.controller.apply(
+            device: device,
+            masterVolume: 0.5,
+            masterMuted: true,
+            masterBalance: 0,
+            forced: false
+        )
+        #expect(fake.hardwareWrites.count == 1)
+
+        // Forcing software volume starts the tap and neutralizes hardware once.
+        fake.controller.apply(
+            device: device,
+            masterVolume: 0.5,
+            masterMuted: true,
+            masterBalance: 0,
+            forced: true
+        )
+        #expect(fake.startCalls == ["built-in"])
+        #expect(fake.controller.softwareVolumeActive)
+        #expect(fake.hardwareWrites.count == 2)
+        #expect(fake.hardwareWrites.last?.state.volume == 1.0)
+        #expect(fake.hardwareWrites.last?.state.muted == false)
+
+        // Further software updates do not rewrite hardware every tick.
+        fake.controller.apply(
+            device: device,
+            masterVolume: 0.2,
+            masterMuted: false,
+            masterBalance: 0,
+            forced: true
+        )
+        #expect(fake.hardwareWrites.count == 2)
+        #expect(fake.tapUpdates.last?.gain == 0.2)
+    }
+
+    @Test("Software tap failure does not neutralize hardware state")
+    @MainActor
+    func softwareTapFailureLeavesHardwareUntouched() {
+        let fake = MasterOutputFake()
+        fake.startError = AudioTapFailure("permission required")
+        let device = makeOutputDevice(uid: "built-in", mechanisms: [.virtualMain])
+
+        fake.controller.apply(
+            device: device,
+            masterVolume: 0.5,
+            masterMuted: false,
+            masterBalance: 0.5,
+            forced: false
+        )
+        #expect(!fake.controller.softwareVolumeActive)
+        #expect(fake.hardwareWrites.isEmpty)
+        #expect(fake.startCalls == ["built-in"])
     }
 
     @Test("App tap gain and master software volume/balance compose without duplicate audio")
@@ -335,14 +406,17 @@ struct MasterOutputPolicyTests {
         let device = makeOutputDevice(uid: "built-in", mechanisms: [.virtualMain])
 
         fake.controller.apply(device: device, masterVolume: 0.8, masterMuted: false, masterBalance: 0, forced: false)
-        #expect(fake.hardwareWrites.count == 1)
+        // One failed hardware write + one best-effort unity normalization attempt.
+        #expect(fake.hardwareWrites.count == 2)
+        #expect(fake.hardwareWrites.last?.state.volume == 1.0)
+        #expect(fake.hardwareWrites.last?.state.muted == false)
         #expect(fake.startCalls == ["built-in"])
         #expect(fake.controller.softwareVolumeActive)
         #expect(fake.controller.activeAction == .softwareVolume)
         #expect(fake.controller.lastError == nil)
 
         fake.controller.apply(device: device, masterVolume: 0.3, masterMuted: false, masterBalance: 0, forced: false)
-        #expect(fake.hardwareWrites.count == 1, "Fallback state should avoid retrying the broken hardware write")
+        #expect(fake.hardwareWrites.count == 2, "Fallback state should avoid retrying hardware writes on every update")
         #expect(fake.startCalls == ["built-in"])
         #expect(fake.tapUpdates.last?.gain == 0.3)
         #expect(fake.controller.softwareVolumeActive)
