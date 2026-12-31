@@ -165,8 +165,8 @@ Priority counts: **P0 = 2**, **P1 = 13**, **P2 = 13**, **P3 = 6**.
   - `MeterLevelsModel` owns per-bundleID `MeterRowModel` observables; `AppLevelMeterView` observes only its row; test verifies sibling rows do not publish on another row's change; manual UI CPU capture remains on the validation checklist (`docs/PROFILING.md`).
 - [x] **F17 — Real-time callback hot path** (P2, M/L) — **DONE**
   - Flat preallocated setup/delay tables + scratch buffers; redundant `memset` skipped on fully written common paths; `vDSP_maxmgv` peak skips limiter loop below threshold; over-threshold chunks vectorized (`vvtanhf` + sign restore); chunk-parity test; measured bypass 1.52→0.89 µs, 10-band 56.0→54.4 µs, overdrive 57.5→56.3 µs (`docs/PROFILING.md`); Instruments callback/missed-cycle validation remains manual.
-- [ ] **F20 — Status item dedupe/caching** (P2, S)
-  - Cache symbol images, drop redundant `receive(on:)`, deduplicate `(muted, rounded percent)`.
+- [x] **F20 — Status item dedupe/caching** (P2, S) — **DONE**
+  - Cached menu-bar symbol images/font; removed redundant `receive(on:)` on main-actor publisher; deduplicated updates via `StatusItemPresentation` (muted/rounded percent derived symbol+title; non-finite safe); test added; manual menu-bar CPU capture pending.
 - [ ] **F21 — Lazy HUD creation** (P2, S)
   - Instantiate `VolumeHUDController` on first show/software-volume activation; safely handle nil HUD in actions.
 - [ ] **F22 — Persistence write efficiency** (P2, M)
@@ -367,4 +367,5 @@ Update this log after each committed fix so work can resume after an interruptio
 | U5 profiling gate started | In progress | — | `ToneTapBench` added (`Swift run -c release ToneTapBench`); baseline captured in `docs/PROFILING.md`; runtime/UI CoreAudio metrics require manual macOS validation |
 | F15 EQ curve/Magic Boost | Done | `64f6c01` | Magic Boost parity in response/curve + view; Equatable curve child caches recompute; trig hoisted; tests added; bench ~9.1→9.3 µs (noise; caching structural); 94 tests pass |
 | F16 per-row meters | Done | `33097e5` | Per-bundleID `MeterRowModel` observables; UI meters observe only their row; publication isolation test added; manual Instruments UI capture pending; 94 tests pass |
-| F17 RT hot path | Done | (this commit) | Flat setup/delay/scratch pointers; memset only when unwritten; maxmgv skip + vectorized limiter; parity test; bench bypass -41%, 10-band -3%, overdrive -2%; RT-safety audit; 95 tests pass |
+| F17 RT hot path | Done | `e7f01ce` | Flat setup/delay/scratch pointers; memset only when unwritten; maxmgv skip + vectorized limiter; parity test; bench bypass -41%, 10-band -3%, overdrive -2%; RT-safety audit; 95 tests pass |
+| F20 status item dedupe | Done | (this commit) | Cached symbol images/font, dropped redundant receive(on:), `StatusItemPresentation` dedupe + test; manual menu-bar CPU capture pending; 96 tests pass |

@@ -44,6 +44,14 @@ improvement for optimizations that are accepted. At 48 kHz a 512-frame block is
 
 ## After-item measurements
 
+### F20 — Status item dedupe/caching
+
+- Cached the two menu-bar symbol images and title font; removed redundant
+  `receive(on: DispatchQueue.main)` on the `@MainActor` engine pipeline; status
+  item updates now compare a `StatusItemPresentation` (symbol/title/muted/
+  rounded percent) and skip unchanged updates. Formatting/dedupe tested;
+  menu-bar CPU capture is part of the manual UI validation.
+
 ### F17 — Real-time callback hot path
 
 - Changes: flat preallocated setup/delay tables and reusable limiter scratch

@@ -11,6 +11,17 @@ final class ToneTapAppDelegate: NSObject, NSApplicationDelegate {
     private let popoverState = PopoverState()
 
     private var statusItem: NSStatusItem?
+    private var displayedStatusPresentation: StatusItemPresentation?
+    private static let statusTitleFont = NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .medium)
+    private static let statusSymbolConfig = NSImage.SymbolConfiguration(pointSize: 12, weight: .medium)
+    private lazy var statusSymbolImages: [String: NSImage] = {
+        var images: [String: NSImage] = [:]
+        for name in ["speaker.slash.fill", "slider.horizontal.3"] {
+            images[name] = NSImage(systemSymbolName: name, accessibilityDescription: "ToneTap")?
+                .withSymbolConfiguration(Self.statusSymbolConfig)
+        }
+        return images
+    }()
     private var mainPanel: ToneTapPanel?
     private var sidePanel: ToneTapPanel?
     private var mainHost: NSHostingView<ToneTapMainWindowView>?
@@ -121,7 +132,6 @@ final class ToneTapAppDelegate: NSObject, NSApplicationDelegate {
     private func bindState() {
         engine.$masterVolume
             .combineLatest(engine.$masterMuted)
-            .receive(on: DispatchQueue.main)
             .sink { [weak self] _, _ in
                 self?.updateStatusItem()
             }
@@ -232,14 +242,16 @@ final class ToneTapAppDelegate: NSObject, NSApplicationDelegate {
 
     private func updateStatusItem() {
         guard let button = statusItem?.button else { return }
-        let symbolName = engine.masterMuted ? "speaker.slash.fill" : "slider.horizontal.3"
-        let config = NSImage.SymbolConfiguration(pointSize: 12, weight: .medium)
-        button.image = NSImage(systemSymbolName: symbolName, accessibilityDescription: "ToneTap")?
-            .withSymbolConfiguration(config)
-        let title = engine.masterMuted ? " Muted" : " \(Int((engine.masterVolume * 100).rounded()))%"
+        let presentation = StatusItemPresentation.make(
+            volume: engine.masterVolume,
+            muted: engine.masterMuted
+        )
+        guard presentation != displayedStatusPresentation else { return }
+        displayedStatusPresentation = presentation
+        button.image = statusSymbolImages[presentation.symbolName]
         button.attributedTitle = NSAttributedString(
-            string: title,
-            attributes: [.font: NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .medium)]
+            string: presentation.title,
+            attributes: [.font: Self.statusTitleFont]
         )
     }
 

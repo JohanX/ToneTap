@@ -213,6 +213,26 @@ struct ModelTests {
         #expect(AppSettingsDelta(old: base, new: base).isEmpty)
     }
 
+    @Test("Status item presentation deduplicates rounded percent and mute state")
+    func statusItemPresentation() {
+        let normal = StatusItemPresentation.make(volume: 0.604, muted: false)
+        #expect(normal.title == " 60%")
+        #expect(normal.symbolName == "slider.horizontal.3")
+        #expect(normal.percent == 60)
+        #expect(StatusItemPresentation.make(volume: 0.6004, muted: false) == normal)
+
+        let muted = StatusItemPresentation.make(volume: 0.604, muted: true)
+        #expect(muted.title == " Muted")
+        #expect(muted.symbolName == "speaker.slash.fill")
+        #expect(muted != normal)
+
+        // Integral state changes are distinct; non-finite input formats safely.
+        #expect(StatusItemPresentation.make(volume: 0.62, muted: false) != normal)
+        let safeNaN = StatusItemPresentation.make(volume: .nan, muted: false)
+        #expect(safeNaN.title == " 0%")
+        #expect(safeNaN.percent == 0)
+    }
+
     @Test("EQProcessor exposes the standard 10-band frequency grid")
     func eqFrequencies() {
         #expect(EQProcessor.frequencies == [32, 64, 125, 250, 500, 1000, 2000, 4000, 8000, 16000])
