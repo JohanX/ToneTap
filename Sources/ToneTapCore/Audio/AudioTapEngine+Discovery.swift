@@ -91,16 +91,29 @@ extension AudioTapEngine {
             hardwareEchoSuppressor.reset()
         }
 
-        outputDevices = outputs
-        inputDevices = inputs
-        defaultOutputDevice = newDefaultOutput
-        defaultInputDevice = inputs.first(where: { $0.isDefault }) ?? inputs.first
+        if outputDevices != outputs {
+            outputDevices = outputs
+        }
+        if inputDevices != inputs {
+            inputDevices = inputs
+        }
+        if defaultOutputDevice != newDefaultOutput {
+            defaultOutputDevice = newDefaultOutput
+        }
+        let newDefaultInput = inputs.first(where: { $0.isDefault }) ?? inputs.first
+        if defaultInputDevice != newDefaultInput {
+            defaultInputDevice = newDefaultInput
+        }
         updateSoftwareVolumeMode()
     }
 
     public func refreshRunningApps() {
         let myPID = getpid()
-        let audioProcesses = queryAudioProcessObjects().filter { $0.pid != myPID }
+        let allAudioProcesses = queryAudioProcessObjects()
+        if let ownProcess = allAudioProcesses.first(where: { $0.pid == myPID }) {
+            ownProcessObjectID = ownProcess.objectID
+        }
+        let audioProcesses = allAudioProcesses.filter { $0.pid != myPID }
         let discovered = audioProcesses.map {
             DiscoveredAudioProcess(
                 objectID: $0.objectID,
@@ -111,6 +124,7 @@ extension AudioTapEngine {
         }
 
         var regularAppByBundle: [String: NSRunningApplication] = [:]
+        var nextPresentationCache: [String: CachedAppPresentation] = [:]
         var byBundle: [String: RunningAudioApp] = [:]
 
         for app in NSWorkspace.shared.runningApplications {
@@ -123,21 +137,48 @@ extension AudioTapEngine {
                 continue
             }
             regularAppByBundle[bundleID] = app
+            let presentation: CachedAppPresentation
+            if let cached = appPresentationCache[bundleID], cached.pid == app.processIdentifier {
+                presentation = cached
+            } else {
+                presentation = CachedAppPresentation(
+                    pid: app.processIdentifier,
+                    displayName: cleanDisplayName(app.localizedName ?? friendlyNameFromBundleID(bundleID)),
+                    icon: app.icon
+                )
+            }
+            nextPresentationCache[bundleID] = presentation
             byBundle[bundleID] = RunningAudioApp(
                 bundleID: bundleID,
-                pid: app.processIdentifier,
-                displayName: cleanDisplayName(app.localizedName ?? friendlyNameFromBundleID(bundleID)),
-                icon: app.icon,
+                pid: presentation.pid,
+                displayName: presentation.displayName,
+                icon: presentation.icon,
                 processObjectIDs: [],
                 isPlayingAudio: false
             )
         }
+        appPresentationCache = nextPresentationCache
 
         // Attribute each audio process to exactly one owner: its own regular app,
         // an app with the same bundle ID, an owning app resolved from helper/ancestor
         // information, or a standalone fallback entry for unattributed processes.
+        // Resolved owners are cached by process object so icon/bundle/ancestor walks
+        // only run when the process list actually changes.
         var ownerByObjectID: [AudioObjectID: String] = [:]
         var fallbackOwnerMetadata: [String: (pid: pid_t, displayName: String, icon: NSImage?)] = [:]
+        var nextProcessOwnerCache: [AudioObjectID: CachedProcessOwner] = [:]
+
+        // Ownership can change when a regular app launches/terminates or the
+        // CoreAudio process list changes. Between those events (e.g. repeated
+        // playback-state polls), reuse the resolved owner metadata.
+        var ownerCacheSignature: [String] = regularAppByBundle.keys.sorted().map { bundleID in
+            let pid = regularAppByBundle[bundleID]?.processIdentifier ?? 0
+            return "app:\(bundleID):\(pid)"
+        }
+        ownerCacheSignature += audioProcesses
+            .sorted { $0.objectID < $1.objectID }
+            .map { "proc:\($0.objectID):\($0.pid):\($0.bundleID ?? "")" }
+        let canReuseOwnerCache = ownerCacheSignature == processOwnerCacheSignature
 
         for proc in audioProcesses where proc.objectID != AudioObjectID(kAudioObjectUnknown) {
             if let running = NSRunningApplication(processIdentifier: proc.pid),
@@ -154,22 +195,63 @@ extension AudioTapEngine {
                 continue
             }
 
+            if canReuseOwnerCache,
+               let cached = processOwnerCache[proc.objectID],
+               cached.pid == proc.pid,
+               cached.sourceBundleID == proc.bundleID {
+                ownerByObjectID[proc.objectID] = cached.ownerBundleID
+                if byBundle[cached.ownerBundleID] == nil, fallbackOwnerMetadata[cached.ownerBundleID] == nil {
+                    fallbackOwnerMetadata[cached.ownerBundleID] = (
+                        cached.fallbackPid,
+                        cached.fallbackDisplayName,
+                        cached.fallbackIcon
+                    )
+                }
+                nextProcessOwnerCache[proc.objectID] = cached
+                continue
+            }
+
             if let owner = resolveOwningApplication(forPID: proc.pid, bundleID: proc.bundleID, regularByBundle: byBundle) {
                 ownerByObjectID[proc.objectID] = owner.bundleID
                 if byBundle[owner.bundleID] == nil, fallbackOwnerMetadata[owner.bundleID] == nil {
                     fallbackOwnerMetadata[owner.bundleID] = (owner.pid, owner.displayName, owner.icon)
                 }
+                nextProcessOwnerCache[proc.objectID] = CachedProcessOwner(
+                    pid: proc.pid,
+                    sourceBundleID: proc.bundleID,
+                    ownerBundleID: owner.bundleID,
+                    fallbackPid: owner.pid,
+                    fallbackDisplayName: owner.displayName,
+                    fallbackIcon: owner.icon
+                )
                 continue
             }
 
             let rawBundle = proc.bundleID ?? "pid.\(proc.pid)"
             ownerByObjectID[proc.objectID] = rawBundle
-            if byBundle[rawBundle] == nil, fallbackOwnerMetadata[rawBundle] == nil {
+            let meta: (pid: pid_t, displayName: String, icon: NSImage?)
+            if byBundle[rawBundle] != nil {
+                let existing = byBundle[rawBundle]!
+                meta = (existing.pid, existing.displayName, existing.icon)
+            } else if let existingMeta = fallbackOwnerMetadata[rawBundle] {
+                meta = existingMeta
+            } else {
                 let running = NSRunningApplication(processIdentifier: proc.pid)
                 let fallbackName = cleanDisplayName(running?.localizedName ?? friendlyNameFromBundleID(rawBundle))
-                fallbackOwnerMetadata[rawBundle] = (proc.pid, fallbackName, running?.icon)
+                meta = (proc.pid, fallbackName, running?.icon)
+                fallbackOwnerMetadata[rawBundle] = meta
             }
+            nextProcessOwnerCache[proc.objectID] = CachedProcessOwner(
+                pid: proc.pid,
+                sourceBundleID: proc.bundleID,
+                ownerBundleID: rawBundle,
+                fallbackPid: meta.pid,
+                fallbackDisplayName: meta.displayName,
+                fallbackIcon: meta.icon
+            )
         }
+        processOwnerCache = nextProcessOwnerCache
+        processOwnerCacheSignature = ownerCacheSignature
 
         let groups = ProcessAttribution.group(processes: discovered) { proc in
             ownerByObjectID[proc.objectID]
@@ -192,10 +274,13 @@ extension AudioTapEngine {
             }
         }
 
-        // Preserve the previous behavior of resolving a process object for regular
-        // apps that have not produced an audio process object yet.
+        // Resolve a process object for configured non-unity apps that have not
+        // produced one yet. Unity pass-through apps do not need an early tap, so
+        // skip this per-app HAL lookup for the common default configuration.
         for (bundleID, app) in regularAppByBundle {
             guard var existing = byBundle[bundleID], existing.processObjectIDs.isEmpty else { continue }
+            let s = settings(for: bundleID)
+            guard !s.isUnityPassThrough || activeTaps[bundleID] != nil else { continue }
             if let objectID = translatePIDToProcessObject(app.processIdentifier),
                objectID != AudioObjectID(kAudioObjectUnknown) {
                 existing.processObjectIDs = [objectID]
@@ -214,13 +299,16 @@ extension AudioTapEngine {
             return $0.displayName.localizedCaseInsensitiveCompare($1.displayName) == .orderedAscending
         }
 
-        runningApps = sorted
+        if sorted != runningApps {
+            runningApps = sorted
+        }
 
         let liveBundleIDs = Set(sorted.map(\.bundleID))
         for bundleID in Array(activeTaps.keys) where !liveBundleIDs.contains(bundleID) {
             stopTap(for: bundleID, refreshGlobalExclusions: false)
         }
         refreshGlobalTapExclusionsIfNeeded()
+        syncPollingState()
     }
 
     // MARK: - Helper & Sub-Process App Attribution (Matches SoundSource)
@@ -402,6 +490,9 @@ extension AudioTapEngine {
             return []
         }
 
+        var nextMetadataCache: [AudioObjectID: CachedAudioProcessMetadata] = [:]
+        defer { audioProcessMetadataCache = nextMetadataCache }
+
         return list.compactMap { objectID in
             var pid: pid_t = 0
             var pidSize = UInt32(MemoryLayout<pid_t>.size)
@@ -413,7 +504,14 @@ extension AudioTapEngine {
             let pidOK = AudioObjectGetPropertyData(objectID, &pidAddr, 0, nil, &pidSize, &pid) == noErr
             guard pidOK, pid > 0 else { return nil }
 
-            let bundleID = getStringProperty(objectID, selector: kAudioProcessPropertyBundleID)
+            let bundleID: String?
+            if let cached = audioProcessMetadataCache[objectID], cached.pid == pid {
+                bundleID = cached.bundleID
+            } else {
+                bundleID = getStringProperty(objectID, selector: kAudioProcessPropertyBundleID)
+            }
+            nextMetadataCache[objectID] = CachedAudioProcessMetadata(pid: pid, bundleID: bundleID)
+
             var isRunningOut: UInt32 = 0
             var outSize = UInt32(MemoryLayout<UInt32>.size)
             var outAddr = AudioObjectPropertyAddress(

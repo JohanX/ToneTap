@@ -23,6 +23,7 @@ extension AudioTapEngine {
     }
 
     func reconcileTap(for app: RunningAudioApp) {
+        defer { syncPollingState() }
         let s = settings(for: app.bundleID)
         let existing = activeTaps[app.bundleID]
         let processIDs = resolvedProcessObjectIDs(for: app)
@@ -46,15 +47,32 @@ extension AudioTapEngine {
             stopTap(for: app.bundleID, refreshGlobalExclusions: false)
 
         case .keep:
-            guard let existing else { return }
-            existing.processor.configure(
-                bandsDB: s.bandsDB,
-                preampDB: s.preampDB,
-                highPassHz: s.highPassHz,
-                enabled: s.eqEnabled,
-                magicBoost: s.magicBoost
+            guard var existing = activeTaps[app.bundleID] else { return }
+            var didChange = false
+            let desiredDSP = TapDSPConfiguration(settings: s)
+            if existing.appliedDSP != desiredDSP {
+                existing.processor.configure(
+                    bandsDB: s.bandsDB,
+                    preampDB: s.preampDB,
+                    highPassHz: s.highPassHz,
+                    enabled: s.eqEnabled,
+                    magicBoost: s.magicBoost
+                )
+                existing.appliedDSP = desiredDSP
+                didChange = true
+            }
+            let desiredGain = tapProcessorGain(
+                targetDeviceUID: existing.targetDeviceUID,
+                settings: s
             )
-            applyAppTapGainAndBalance(existing, settings: s)
+            if existing.appliedGainBalance != desiredGain {
+                applyAppTapGainAndBalance(to: existing.processor, targetDeviceUID: existing.targetDeviceUID, settings: s)
+                existing.appliedGainBalance = desiredGain
+                didChange = true
+            }
+            if didChange {
+                activeTaps[app.bundleID] = existing
+            }
 
         case .restart:
             stopTap(for: app.bundleID, refreshGlobalExclusions: false)
@@ -190,7 +208,12 @@ extension AudioTapEngine {
             ioProcID: validProcID,
             processor: processor,
             targetDeviceUID: targetDevice.uid,
-            targetProcessIDs: uniqueIDs
+            targetProcessIDs: uniqueIDs,
+            appliedDSP: TapDSPConfiguration(settings: settings),
+            appliedGainBalance: tapProcessorGain(
+                targetDeviceUID: targetDevice.uid,
+                settings: settings
+            )
         )
         lastError = nil
         activeTapCount = activeTaps.count + (globalTapHandle != nil ? 1 : 0)
@@ -198,6 +221,7 @@ extension AudioTapEngine {
 
     public func stopTap(for bundleID: String) {
         stopTap(for: bundleID, refreshGlobalExclusions: true)
+        syncPollingState()
     }
 
     func stopTap(for bundleID: String, refreshGlobalExclusions: Bool) {
@@ -207,7 +231,7 @@ extension AudioTapEngine {
             AudioHardwareDestroyAggregateDevice(handle.aggregateID)
             AudioHardwareDestroyProcessTap(handle.tapID)
             activeTapCount = activeTaps.count + (globalTapHandle != nil ? 1 : 0)
-            appLevels[bundleID] = 0
+            meterLevels.setLevel(0, for: bundleID)
         }
         if refreshGlobalExclusions {
             refreshGlobalTapExclusionsIfNeeded()

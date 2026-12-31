@@ -444,7 +444,6 @@ struct ToneTapMainWindowView: View {
             return false
         }()
         let maxGain: Double = s.overdriveEnabled ? 4.0 : 2.0
-        let level = engine.appLevels[app.bundleID] ?? 0
         let isOverdrive = s.volume > 1.01 && !s.muted
 
         VStack(alignment: .leading, spacing: 5) {
@@ -479,7 +478,12 @@ struct ToneTapMainWindowView: View {
                                         .foregroundStyle(p.accent)
                                 }
                             }
-                            SegmentedLevelMeter(level: Double(level), muted: s.muted, palette: p)
+                            AppLevelMeterView(
+                                meterLevels: engine.meterLevels,
+                                bundleID: app.bundleID,
+                                muted: s.muted,
+                                palette: p
+                            )
                         }
                         Spacer(minLength: 0)
                     }

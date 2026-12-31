@@ -40,22 +40,9 @@ final class ToneTapAppDelegate: NSObject, NSApplicationDelegate {
         }
         statusItem = item
 
-        let main = makeFloatingPanel()
-        let mainHosting = ToneTapHostingView(rootView: ToneTapMainWindowView(engine: engine, state: popoverState))
-        mainHosting.wantsLayer = true
-        mainHosting.layer?.backgroundColor = NSColor.clear.cgColor
-        main.contentView = mainHosting
-        mainPanel = main
-        mainHost = mainHosting
-
-        let side = makeFloatingPanel()
-        let sideHosting = ToneTapHostingView(rootView: ToneTapSideWindowView(engine: engine, state: popoverState))
-        sideHosting.wantsLayer = true
-        sideHosting.layer?.backgroundColor = NSColor.clear.cgColor
-        side.contentView = sideHosting
-        sidePanel = side
-        sideHost = sideHosting
-
+        // Panels and SwiftUI hosting views are created only when the menu is
+        // opened. Closed/idle ToneTap therefore has no hidden view graph to
+        // invalidate, and closing a panel releases its hosting view entirely.
         applyAppearance(popoverState.themeOverride)
         updateStatusItem()
         bindState()
@@ -87,6 +74,10 @@ final class ToneTapAppDelegate: NSObject, NSApplicationDelegate {
             }
             return handled ? nil : event
         }
+    }
+
+    func applicationDidBecomeActive(_ notification: Notification) {
+        mediaKeyMonitor?.retryPermissionIfNeeded()
     }
 
     func applicationWillTerminate(_ notification: Notification) {
@@ -146,7 +137,8 @@ final class ToneTapAppDelegate: NSObject, NSApplicationDelegate {
         popoverState.$drawer
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in
-                DispatchQueue.main.async {
+                guard let self, self.isOpen else { return }
+                DispatchQueue.main.async { [weak self] in
                     self?.syncSidePanelVisibilityAndFrame()
                 }
             }
@@ -156,7 +148,8 @@ final class ToneTapAppDelegate: NSObject, NSApplicationDelegate {
             .merge(with: popoverState.$showAllApps)
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in
-                DispatchQueue.main.async {
+                guard let self, self.isOpen else { return }
+                DispatchQueue.main.async { [weak self] in
                     self?.updateMainPanelFrame()
                     self?.syncSidePanelVisibilityAndFrame()
                 }
@@ -166,7 +159,8 @@ final class ToneTapAppDelegate: NSObject, NSApplicationDelegate {
         engine.$runningApps
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in
-                DispatchQueue.main.async {
+                guard let self, self.isOpen else { return }
+                DispatchQueue.main.async { [weak self] in
                     self?.updateMainPanelFrame()
                 }
             }
@@ -175,7 +169,8 @@ final class ToneTapAppDelegate: NSObject, NSApplicationDelegate {
         engine.$lastError
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in
-                DispatchQueue.main.async {
+                guard let self, self.isOpen else { return }
+                DispatchQueue.main.async { [weak self] in
                     self?.updateMainPanelFrame()
                 }
             }
@@ -184,7 +179,8 @@ final class ToneTapAppDelegate: NSObject, NSApplicationDelegate {
         engine.$showOnlyPlayingApps
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in
-                DispatchQueue.main.async {
+                guard let self, self.isOpen else { return }
+                DispatchQueue.main.async { [weak self] in
                     self?.updateMainPanelFrame()
                 }
             }
@@ -193,7 +189,8 @@ final class ToneTapAppDelegate: NSObject, NSApplicationDelegate {
         engine.$outputDevices
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in
-                DispatchQueue.main.async {
+                guard let self, self.isOpen else { return }
+                DispatchQueue.main.async { [weak self] in
                     self?.syncSidePanelVisibilityAndFrame()
                 }
             }
@@ -261,8 +258,39 @@ final class ToneTapAppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    private func ensurePanelsCreated() {
+        if mainPanel == nil {
+            mainPanel = makeFloatingPanel()
+        }
+        if mainHost == nil, let mainPanel {
+            let hosting = ToneTapHostingView(
+                rootView: ToneTapMainWindowView(engine: engine, state: popoverState)
+            )
+            hosting.wantsLayer = true
+            hosting.layer?.backgroundColor = NSColor.clear.cgColor
+            mainPanel.contentView = hosting
+            mainHost = hosting
+        }
+
+        if sidePanel == nil {
+            sidePanel = makeFloatingPanel()
+        }
+        if sideHost == nil, let sidePanel {
+            let hosting = ToneTapHostingView(
+                rootView: ToneTapSideWindowView(engine: engine, state: popoverState)
+            )
+            hosting.wantsLayer = true
+            hosting.layer?.backgroundColor = NSColor.clear.cgColor
+            sidePanel.contentView = hosting
+            sideHost = hosting
+        }
+        applyAppearance(popoverState.themeOverride)
+    }
+
     private func openPanels() {
-        guard let mainPanel, let button = statusItem?.button, let buttonWindow = button.window else { return }
+        guard let button = statusItem?.button, let buttonWindow = button.window else { return }
+        ensurePanelsCreated()
+        guard let mainPanel else { return }
 
         let buttonRectInWindow = button.convert(button.bounds, to: nil)
         let buttonScreenRect = buttonWindow.convertToScreen(buttonRectInWindow)
@@ -278,19 +306,29 @@ final class ToneTapAppDelegate: NSObject, NSApplicationDelegate {
 
         isOpen = true
         applyAppearance(popoverState.themeOverride)
+        engine.setMeteringActive(true)
+        engine.refreshRunningApps()
         updateMainPanelFrame()
         mainPanel.makeKeyAndOrderFront(nil)
         NSApp.activate()
         syncSidePanelVisibilityAndFrame()
         installGlobalClickMonitor()
+        mediaKeyMonitor?.retryPermissionIfNeeded()
     }
 
     private func closePanels() {
         isOpen = false
         removeGlobalClickMonitor()
+        engine.setMeteringActive(false)
         sidePanel?.orderOut(nil)
         mainPanel?.orderOut(nil)
         popoverState.drawer = .none
+        // Release hidden SwiftUI hosting views so they cannot observe or redraw
+        // while the panels are closed.
+        mainPanel?.contentView = nil
+        sidePanel?.contentView = nil
+        mainHost = nil
+        sideHost = nil
     }
 
     private func updateMainPanelFrame() {

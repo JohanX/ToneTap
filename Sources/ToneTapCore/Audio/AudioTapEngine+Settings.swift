@@ -36,6 +36,7 @@ extension AudioTapEngine {
 
         appSettings[bundleID] = current
         schedulePersistState()
+        defer { syncPollingState() }
 
         let delta = AppSettingsDelta(old: previous, new: current)
         guard delta.affectsAudioProcessing else { return }
@@ -47,18 +48,35 @@ extension AudioTapEngine {
         }
 
         if let existing = activeTaps[bundleID] {
+            var updated = existing
             if delta.dspChanged {
-                existing.processor.configure(
-                    bandsDB: current.bandsDB,
-                    preampDB: current.preampDB,
-                    highPassHz: current.highPassHz,
-                    enabled: current.eqEnabled,
-                    magicBoost: current.magicBoost
-                )
+                let desiredDSP = TapDSPConfiguration(settings: current)
+                if updated.appliedDSP != desiredDSP {
+                    updated.processor.configure(
+                        bandsDB: current.bandsDB,
+                        preampDB: current.preampDB,
+                        highPassHz: current.highPassHz,
+                        enabled: current.eqEnabled,
+                        magicBoost: current.magicBoost
+                    )
+                    updated.appliedDSP = desiredDSP
+                }
             }
             if delta.gainChanged || delta.balanceChanged {
-                applyAppTapGainAndBalance(existing, settings: current)
+                let desiredGain = tapProcessorGain(
+                    targetDeviceUID: updated.targetDeviceUID,
+                    settings: current
+                )
+                if updated.appliedGainBalance != desiredGain {
+                    applyAppTapGainAndBalance(
+                        to: updated.processor,
+                        targetDeviceUID: updated.targetDeviceUID,
+                        settings: current
+                    )
+                    updated.appliedGainBalance = desiredGain
+                }
             }
+            activeTaps[bundleID] = updated
         } else {
             reconcileTap(for: app)
         }

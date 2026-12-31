@@ -120,12 +120,40 @@ final class MediaKeyMonitor: @unchecked Sendable {
         _ = AXIsProcessTrustedWithOptions(options)
     }
 
+    /// Called when ToneTap becomes active again (e.g. returning from System
+    /// Settings after granting Accessibility) so permission is detected
+    /// immediately instead of waiting for the backoff timer.
+    @MainActor
+    func retryPermissionIfNeeded() {
+        guard lock.withLock({ intercepting }) else { return }
+        if installOrEnableTap() {
+            retryTask?.cancel()
+            retryTask = nil
+            publishStatus(active: true, permissionRequired: false)
+        } else if retryTask == nil {
+            startRetryLoopIfNeeded()
+        }
+    }
+
     @MainActor
     private func startRetryLoopIfNeeded() {
         guard retryTask == nil else { return }
         retryTask = Task { @MainActor [weak self] in
+            let delays: [Duration] = [
+                .seconds(1),
+                .seconds(2),
+                .seconds(5),
+                .seconds(10),
+                .seconds(30)
+            ]
+            var attempt = 0
             while !Task.isCancelled {
-                try? await Task.sleep(for: .seconds(1))
+                let delay = delays[min(attempt, delays.count - 1)]
+                do {
+                    try await Task.sleep(for: delay)
+                } catch {
+                    return
+                }
                 guard let self, !Task.isCancelled else { return }
                 let shouldIntercept = self.lock.withLock { self.intercepting }
                 guard shouldIntercept else { return }
@@ -134,6 +162,7 @@ final class MediaKeyMonitor: @unchecked Sendable {
                     self.retryTask = nil
                     return
                 }
+                attempt += 1
             }
         }
     }

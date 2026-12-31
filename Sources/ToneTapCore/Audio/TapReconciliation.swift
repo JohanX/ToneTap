@@ -7,6 +7,24 @@ public enum TapReconciliationAction: Equatable, Sendable {
     case restart
 }
 
+/// DSP parameters last applied to an active tap's processor. Comparing this
+/// before calling `EQProcessor.configure` keeps periodic reconciliation cheap.
+public struct TapDSPConfiguration: Equatable, Sendable {
+    public let bandsDB: [Float]
+    public let preampDB: Float
+    public let highPassHz: Float
+    public let enabled: Bool
+    public let magicBoost: Bool
+
+    public init(settings: AppAudioSettings) {
+        bandsDB = settings.bandsDB
+        preampDB = settings.preampDB
+        highPassHz = settings.highPassHz
+        enabled = settings.eqEnabled
+        magicBoost = settings.magicBoost
+    }
+}
+
 /// Resolves an app's effective output device and decides whether an existing tap
 /// can be kept, must be restarted, or must be stopped.
 public enum TapTargetResolver {

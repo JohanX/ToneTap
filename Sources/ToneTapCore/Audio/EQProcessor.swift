@@ -119,6 +119,12 @@ public final class EQProcessor: @unchecked Sendable {
         }
     }
 
+    /// Discards a peak captured while no meter UI was visible so reopening the
+    /// panel starts from current audio rather than a stale pre-close spike.
+    public func resetPeakLevel() {
+        latestPeakBits.store(Float(0.0).bitPattern, ordering: .relaxed)
+    }
+
     public func setGain(_ gain: Float) {
         linearGainBits.store(max(0.0, min(4.0, gain)).bitPattern, ordering: .relaxed)
     }

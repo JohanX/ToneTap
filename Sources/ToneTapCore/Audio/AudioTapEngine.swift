@@ -22,13 +22,55 @@ public final class AudioTapEngine: ObservableObject {
         let processor: EQProcessor
         let targetDeviceUID: String
         let targetProcessIDs: [AudioObjectID]
+        var appliedDSP: TapDSPConfiguration? = nil
+        var appliedGainBalance: TapProcessorGain? = nil
     }
+
+    struct CachedAppPresentation {
+        let pid: pid_t
+        let displayName: String
+        let icon: NSImage?
+    }
+
+    struct CachedProcessOwner {
+        let pid: pid_t
+        let sourceBundleID: String?
+        let ownerBundleID: String
+        let fallbackPid: pid_t
+        let fallbackDisplayName: String
+        let fallbackIcon: NSImage?
+    }
+
+    struct CachedAudioProcessMetadata {
+        let pid: pid_t
+        let bundleID: String?
+    }
+
+    enum RefreshKind: Hashable {
+        case deviceList
+        case defaultOutput
+        case defaultInput
+        case runningApps
+    }
+
+    /// Row-scoped meter updates are intentionally not part of the engine's
+    /// `@Published` surface so 11 Hz level changes never redraw unrelated views.
+    public let meterLevels = MeterLevelsModel()
 
     var activeTaps: [String: ActiveTapHandle] = [:]
     var globalTapHandle: ActiveTapHandle?
     var globalTapExcludedProcessIDs: Set<AudioObjectID> = []
+    var ownProcessObjectID: AudioObjectID?
+    var appPresentationCache: [String: CachedAppPresentation] = [:]
+    var processOwnerCache: [AudioObjectID: CachedProcessOwner] = [:]
+    var processOwnerCacheSignature: [String] = []
+    var audioProcessMetadataCache: [AudioObjectID: CachedAudioProcessMetadata] = [:]
+    var isMeteringActive = false
+    var isShuttingDown = false
+    var pendingRefreshKinds: Set<RefreshKind> = []
     nonisolated(unsafe) var pollTask: Task<Void, Never>?
     nonisolated(unsafe) var meterTask: Task<Void, Never>?
+    nonisolated(unsafe) var refreshCoalesceTask: Task<Void, Never>?
     nonisolated(unsafe) var workspaceObservers: [NSObjectProtocol] = []
     nonisolated(unsafe) var hardwareListenerBlock: AudioObjectPropertyListenerBlock?
     nonisolated(unsafe) var defaultOutputListenerBlock: AudioObjectPropertyListenerBlock?
@@ -47,7 +89,6 @@ public final class AudioTapEngine: ObservableObject {
     @Published public internal(set) var appSettings: [String: AppAudioSettings] = [:]
     @Published public internal(set) var customPresets: [EQPreset] = []
     @Published public internal(set) var forceSoftwareByUID: [String: Bool] = [:]
-    @Published public internal(set) var appLevels: [String: Float] = [:]
 
     @Published public var masterVolume: Float = 0.75
     @Published public var masterMuted: Bool = false
@@ -111,13 +152,13 @@ public final class AudioTapEngine: ObservableObject {
         // failure is reflected truthfully in published state.
         applyMasterOutputState()
         installListeners()
-        startPollingPlayingState()
-        startMeteringLoop()
+        syncPollingState()
     }
 
     deinit {
         pollTask?.cancel()
         meterTask?.cancel()
+        refreshCoalesceTask?.cancel()
         for obs in workspaceObservers {
             NSWorkspace.shared.notificationCenter.removeObserver(obs)
         }
@@ -165,8 +206,15 @@ public final class AudioTapEngine: ObservableObject {
     }
 
     public func shutdownAllTaps() {
+        isShuttingDown = true
         pollTask?.cancel()
+        pollTask = nil
         meterTask?.cancel()
+        meterTask = nil
+        refreshCoalesceTask?.cancel()
+        refreshCoalesceTask = nil
+        pendingRefreshKinds.removeAll()
+        meterLevels.clear()
         for bundleID in Array(activeTaps.keys) {
             stopTap(for: bundleID, refreshGlobalExclusions: false)
         }
@@ -176,6 +224,24 @@ public final class AudioTapEngine: ObservableObject {
 
     public func isAppTapped(_ bundleID: String) -> Bool {
         activeTaps[bundleID] != nil
+    }
+
+    /// Starts live peak metering only while the ToneTap UI is visible. Metering
+    /// warms up immediately on open and stops completely when both panels hide.
+    public func setMeteringActive(_ active: Bool) {
+        guard isMeteringActive != active else { return }
+        isMeteringActive = active
+        if active {
+            for handle in activeTaps.values {
+                handle.processor.resetPeakLevel()
+            }
+            startMeteringLoop()
+        } else {
+            meterTask?.cancel()
+            meterTask = nil
+            meterLevels.clear()
+        }
+        syncPollingState()
     }
 
     /// Updated by the app's media-key monitor so the UI can report whether

@@ -290,7 +290,10 @@ extension AudioTapEngine {
         )
         // Published state must reflect an actually running global tap, never just
         // the requested mode. `applyMasterOutputState()` performs start/stop.
-        softwareVolumeActive = required && globalTapHandle?.targetDeviceUID == device.uid
+        let nextActive = required && globalTapHandle?.targetDeviceUID == device.uid
+        if softwareVolumeActive != nextActive {
+            softwareVolumeActive = nextActive
+        }
     }
 
     func hardwareIdentityChanged(
@@ -442,8 +445,16 @@ extension AudioTapEngine {
     }
 
     func refreshAppTapMasterProcessing() {
-        for (bundleID, handle) in activeTaps {
+        for bundleID in Array(activeTaps.keys) {
+            guard var handle = activeTaps[bundleID] else { continue }
+            let desired = tapProcessorGain(
+                targetDeviceUID: handle.targetDeviceUID,
+                settings: settings(for: bundleID)
+            )
+            guard handle.appliedGainBalance != desired else { continue }
             applyAppTapGainAndBalance(handle, settings: settings(for: bundleID))
+            handle.appliedGainBalance = desired
+            activeTaps[bundleID] = handle
         }
     }
 
@@ -493,8 +504,11 @@ extension AudioTapEngine {
     }
 
     public func startGlobalSoftwareVolumeTap(targetDevice: OutputAudioDevice) throws {
+        if ownProcessObjectID == nil {
+            ownProcessObjectID = translatePIDToProcessObject(getpid())
+        }
         let excluded = GlobalTapExclusionPolicy.exclusions(
-            ownProcessID: translatePIDToProcessObject(getpid()),
+            ownProcessID: ownProcessObjectID,
             tapProcessIDs: activeTaps.values.map(\.targetProcessIDs)
         )
 
@@ -599,9 +613,8 @@ extension AudioTapEngine {
     /// actually changed so start/stop reconciliation remains cheap and idempotent.
     func refreshGlobalTapExclusionsIfNeeded() {
         guard let handle = globalTapHandle else { return }
-        let ownProcessID = translatePIDToProcessObject(getpid())
         let excluded = GlobalTapExclusionPolicy.exclusions(
-            ownProcessID: ownProcessID,
+            ownProcessID: ownProcessObjectID,
             tapProcessIDs: activeTaps.values.map(\.targetProcessIDs)
         )
         guard Set(excluded) != globalTapExcludedProcessIDs else { return }

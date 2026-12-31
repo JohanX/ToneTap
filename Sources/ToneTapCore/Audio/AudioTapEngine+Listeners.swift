@@ -20,7 +20,7 @@ extension AudioTapEngine {
         )
         let devBlock: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
             Task { @MainActor in
-                self?.handleDeviceListChanged()
+                self?.scheduleRefresh(.deviceList)
             }
         }
         hardwareListenerBlock = devBlock
@@ -33,7 +33,7 @@ extension AudioTapEngine {
         )
         let defOutBlock: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
             Task { @MainActor in
-                self?.handleDefaultOutputChanged()
+                self?.scheduleRefresh(.defaultOutput)
             }
         }
         defaultOutputListenerBlock = defOutBlock
@@ -46,8 +46,7 @@ extension AudioTapEngine {
         )
         let defInBlock: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
             Task { @MainActor in
-                self?.refreshDevices()
-                self?.syncInputStateFromHardware()
+                self?.scheduleRefresh(.defaultInput)
             }
         }
         defaultInputListenerBlock = defInBlock
@@ -60,7 +59,7 @@ extension AudioTapEngine {
         )
         let procBlock: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
             Task { @MainActor in
-                self?.refreshRunningApps()
+                self?.scheduleRefresh(.runningApps)
             }
         }
         processListListenerBlock = procBlock
@@ -69,15 +68,56 @@ extension AudioTapEngine {
         let nc = NSWorkspace.shared.notificationCenter
         let launchObs = nc.addObserver(forName: NSWorkspace.didLaunchApplicationNotification, object: nil, queue: .main) { [weak self] _ in
             Task { @MainActor in
-                self?.refreshRunningApps()
+                self?.scheduleRefresh(.runningApps)
             }
         }
         let termObs = nc.addObserver(forName: NSWorkspace.didTerminateApplicationNotification, object: nil, queue: .main) { [weak self] _ in
             Task { @MainActor in
-                self?.refreshRunningApps()
+                self?.scheduleRefresh(.runningApps)
             }
         }
         workspaceObservers = [launchObs, termObs]
+    }
+
+    /// Coalesces the burst of CoreAudio/NSWorkspace notifications that commonly
+    /// accompany app launches and device changes into one refresh pass.
+    func scheduleRefresh(_ kind: RefreshKind) {
+        guard !isShuttingDown else { return }
+        pendingRefreshKinds.insert(kind)
+        guard refreshCoalesceTask == nil else { return }
+        refreshCoalesceTask = Task { @MainActor [weak self] in
+            do {
+                try await Task.sleep(for: .milliseconds(120))
+            } catch {
+                return
+            }
+            guard let self, !Task.isCancelled else { return }
+            self.refreshCoalesceTask = nil
+            let pending = self.pendingRefreshKinds
+            self.pendingRefreshKinds.removeAll()
+            self.performCoalescedRefreshes(pending)
+        }
+    }
+
+    func performCoalescedRefreshes(_ pending: Set<RefreshKind>) {
+        guard !isShuttingDown else { return }
+        var refreshedDevices = false
+        if pending.contains(.deviceList) {
+            handleDeviceListChanged()
+            refreshedDevices = true
+        } else if pending.contains(.defaultOutput) {
+            handleDefaultOutputChanged()
+            refreshedDevices = true
+        }
+        if pending.contains(.defaultInput) {
+            if !refreshedDevices {
+                refreshDevices()
+            }
+            syncInputStateFromHardware()
+        }
+        if pending.contains(.runningApps) {
+            refreshRunningApps()
+        }
     }
 
     // MARK: - Hardware Output Property Observation
@@ -235,46 +275,92 @@ extension AudioTapEngine {
         refreshGlobalTapExclusionsIfNeeded()
     }
 
+    /// Polling is only needed while the UI is visible or while at least one
+    /// running app has non-unity settings that may need an automatic tap when
+    /// playback starts. Unity pass-through menus and closed idle panels do no
+    /// periodic CoreAudio/icon discovery at all.
+    func shouldPollPlayingState() -> Bool {
+        PlayingStatePollingPolicy.shouldPoll(
+            isMeteringActive: isMeteringActive,
+            hasActiveTaps: !activeTaps.isEmpty,
+            hasConfiguredNonUnityApps: runningApps.contains {
+                !settings(for: $0.bundleID).isUnityPassThrough
+            },
+            isShuttingDown: isShuttingDown
+        )
+    }
+
+    func syncPollingState() {
+        guard shouldPollPlayingState() else {
+            pollTask?.cancel()
+            pollTask = nil
+            return
+        }
+        guard pollTask == nil else { return }
+        startPollingPlayingState()
+    }
+
     func startPollingPlayingState() {
-        pollTask = Task { [weak self] in
+        pollTask = Task { @MainActor [weak self] in
             while !Task.isCancelled {
-                try? await Task.sleep(for: .seconds(2))
-                guard let self else { break }
-                self.refreshRunningApps()
-                for app in self.runningApps {
-                    let s = self.settings(for: app.bundleID)
-                    let hasTap = self.activeTaps[app.bundleID] != nil
-                    if hasTap || (app.isPlayingAudio && !s.isUnityPassThrough) {
-                        self.reconcileTap(for: app)
-                    }
+                do {
+                    try await Task.sleep(for: .seconds(2))
+                } catch {
+                    return
                 }
+                guard let self, !Task.isCancelled else { return }
+                guard self.shouldPollPlayingState() else {
+                    self.pollTask = nil
+                    return
+                }
+                self.pollPlayingState()
+            }
+        }
+    }
+
+    func pollPlayingState() {
+        refreshRunningApps()
+        for app in runningApps {
+            let s = settings(for: app.bundleID)
+            let hasTap = activeTaps[app.bundleID] != nil
+            if hasTap || (app.isPlayingAudio && !s.isUnityPassThrough) {
+                reconcileTap(for: app)
             }
         }
     }
 
     func startMeteringLoop() {
-        meterTask = Task { [weak self] in
+        guard meterTask == nil, isMeteringActive else { return }
+        meterTask = Task { @MainActor [weak self] in
             while !Task.isCancelled {
-                try? await Task.sleep(for: .milliseconds(90))
-                guard let self else { break }
-                var next: [String: Float] = [:]
-                for app in self.runningApps {
-                    let s = self.settings(for: app.bundleID)
-                    if s.muted {
-                        next[app.bundleID] = 0
-                    } else if let handle = self.activeTaps[app.bundleID] {
-                        let peak = handle.processor.consumePeakLevel()
-                        next[app.bundleID] = min(1.0, peak)
-                    } else if app.isPlayingAudio {
-                        // Subtle activity indicator when CoreAudio reports active output in pass-through mode
-                        next[app.bundleID] = 0.25
-                    } else {
-                        next[app.bundleID] = 0
-                    }
+                guard let self, self.isMeteringActive else { break }
+                self.publishMeterLevels()
+                do {
+                    try await Task.sleep(for: .milliseconds(90))
+                } catch {
+                    break
                 }
-                self.appLevels = next
             }
         }
+    }
+
+    func publishMeterLevels() {
+        var next: [String: Float] = [:]
+        for app in runningApps {
+            let s = settings(for: app.bundleID)
+            if s.muted {
+                next[app.bundleID] = 0
+            } else if let handle = activeTaps[app.bundleID] {
+                let peak = handle.processor.consumePeakLevel()
+                next[app.bundleID] = min(1.0, peak)
+            } else if app.isPlayingAudio {
+                // Subtle activity indicator when CoreAudio reports active output in pass-through mode
+                next[app.bundleID] = 0.25
+            } else {
+                next[app.bundleID] = 0
+            }
+        }
+        meterLevels.update(rawLevels: next)
     }
 
     // MARK: - CoreAudio Property Helpers
