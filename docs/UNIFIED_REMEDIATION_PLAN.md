@@ -135,8 +135,8 @@ Priority counts: **P0 = 2**, **P1 = 13**, **P2 = 13**, **P3 = 6**.
   - See detailed spec in §5.1. Format inventory in `docs/AUDIO_FORMAT_INVENTORY.md`; tap format validated before IOProc; explicit interleaved/planar/mono mapping with deterministic silence fallback; full layout test matrix added.
 - [x] **U2 — Filter setup failure handling** (P2, M — new, external §6) — **DONE**
   - See §5.2. `configure()` is all-or-nothing, returns `ConfigurationResult`, keeps last valid filter/state, destroys partial setups once, logs failure outside callback; engine only records `appliedDSP` on `.applied`; injectable factory test seam + failure/recovery test added.
-- [ ] **F5 — Sample-rate change reconciliation** (P1, M)
-  - Store applied sample rate in `ActiveTapHandle`; include in reconciliation action (`.restart` or coefficient rebuild); observe `kAudioDevicePropertyNominalSampleRate` for active targets; test unchanged UID/process set with changed rate.
+- [x] **F5 — Sample-rate change reconciliation** (P1, M) — **DONE**
+  - `ActiveTapHandle` stores `appliedSampleRate`; resolver restarts when UID/process set is unchanged but rate differs beyond 0.5 Hz; per-device `kAudioDevicePropertyNominalSampleRate` listeners planned by UID+objectID (re-registered on ID reuse) for app and global tap targets; global tap recreates at new rate; pure resolver/planner tests added.
 - [ ] **F3 — Persistence hardening & recovery** (P1, M — expanded per external §5)
   - See §5.3. Validate/clamp ranges (finite checks, 10 bands, master/app/preset/HPF/pan bounds); decode collections entry-by-entry; add schema version + custom `Decodable` defaults; log failure category without payloads; preserve/back up unreadable data until recovery succeeds; safe/atomic writes; guard `Int` formatting sinks.
 - [ ] **F8 — Input volume/mute sync unification** (P1, M)
@@ -356,4 +356,5 @@ Update this log after each committed fix so work can resume after an interruptio
 | F7 stale side drawer | Done | `9627762` | Reset drawer to `.none` when selected app leaves `runningApps`; fallback close UI; resync side panel frame on content height changes; 69 tests pass |
 | F11 retry global tap | Done | `50278ed` | Refresh button retries immediately; polling stays active and retries missing required tap with exponential backoff; policy test updated; 69 tests pass |
 | U1 buffer formats/layouts | Done | `f60b742` | Tap ASBD validation before IOProc + runtime layout validation; explicit mono/stereo interleaved/planar mapping; deterministic zero fallback; format inventory doc; layout matrix tests; 74 tests pass |
-| U2 filter setup failure | Done | (this commit) | Atomic `configure()` with `ConfigurationResult`; failed allocations leave prior DSP state untouched, partial setups destroyed once, failure logged/returned; engine does not mark `appliedDSP` on failure; factory seam + recovery test; 75 tests pass |
+| U2 filter setup failure | Done | `617359a` | Atomic `configure()` with `ConfigurationResult`; failed allocations leave prior DSP state untouched, partial setups destroyed once, failure logged/returned; engine does not mark `appliedDSP` on failure; factory seam + recovery test; 75 tests pass |
+| F5 sample-rate reconciliation | Done | (this commit) | Store applied sample rate on tap handles; restart taps when rate changes with unchanged UID/processes; observe nominal sample rate on active app/global tap targets with UID-aware planner; global tap restarts at new rate; tests added; 77 tests pass |

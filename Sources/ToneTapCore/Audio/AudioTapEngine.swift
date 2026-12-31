@@ -22,6 +22,7 @@ public final class AudioTapEngine: ObservableObject {
         let processor: EQProcessor
         let targetDeviceUID: String
         let targetProcessIDs: [AudioObjectID]
+        let appliedSampleRate: Double
         var appliedDSP: TapDSPConfiguration? = nil
         var appliedGainBalance: TapProcessorGain? = nil
     }
@@ -77,7 +78,9 @@ public final class AudioTapEngine: ObservableObject {
     nonisolated(unsafe) var defaultInputListenerBlock: AudioObjectPropertyListenerBlock?
     nonisolated(unsafe) var processListListenerBlock: AudioObjectPropertyListenerBlock?
     nonisolated(unsafe) var hardwareOutputListenerBlocks: [HardwareOutputListenerKey: AudioObjectPropertyListenerBlock] = [:]
+    nonisolated(unsafe) var sampleRateListenerBlocks: [SampleRateObserverKey: AudioObjectPropertyListenerBlock] = [:]
     var hardwareObservationPlanner = HardwareOutputObservationPlanner()
+    var sampleRateObservationPlanner = SampleRateObservationPlanner()
     var hardwareEchoSuppressor = HardwareOutputEchoSuppressor()
     var selectedHardwareVolumeMechanism: HardwareVolumeMechanism?
     var globalTapRetryAttempts = 0
@@ -202,6 +205,14 @@ public final class AudioTapEngine: ObservableObject {
                 mSelector: key.selector,
                 mScope: key.scope,
                 mElement: key.element
+            )
+            AudioObjectRemovePropertyListenerBlock(key.deviceObjectID, &addr, DispatchQueue.main, block)
+        }
+        for (key, block) in sampleRateListenerBlocks {
+            var addr = AudioObjectPropertyAddress(
+                mSelector: kAudioDevicePropertyNominalSampleRate,
+                mScope: kAudioObjectPropertyScopeGlobal,
+                mElement: kAudioObjectPropertyElementMain
             )
             AudioObjectRemovePropertyListenerBlock(key.deviceObjectID, &addr, DispatchQueue.main, block)
         }

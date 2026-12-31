@@ -22,8 +22,16 @@ extension AudioTapEngine {
         )
     }
 
+    func outputDevice(for UID: String) -> OutputAudioDevice? {
+        outputDevices.first(where: { $0.uid == UID })
+            ?? (defaultOutputDevice?.uid == UID ? defaultOutputDevice : nil)
+    }
+
     func reconcileTap(for app: RunningAudioApp) {
-        defer { syncPollingState() }
+        defer {
+            syncPollingState()
+            updateSampleRateObservers()
+        }
         let s = settings(for: app.bundleID)
         let existing = activeTaps[app.bundleID]
         let processIDs = resolvedProcessObjectIDs(for: app)
@@ -32,6 +40,10 @@ extension AudioTapEngine {
             availableDeviceUIDs: outputDevices.map(\.uid),
             defaultOutputUID: defaultOutputDevice?.uid
         )
+        let targetDevice = targetUID.flatMap { outputDevice(for: $0) }
+        let desiredSampleRate = targetDevice.map {
+            TapTargetResolver.effectiveSampleRate($0.sampleRate)
+        }
 
         let action = TapTargetResolver.action(
             isAppPresent: true,
@@ -39,7 +51,9 @@ extension AudioTapEngine {
             existingTargetUID: existing?.targetDeviceUID,
             existingProcessObjectIDs: existing?.targetProcessIDs ?? [],
             desiredTargetUID: targetUID,
-            desiredProcessObjectIDs: processIDs
+            desiredProcessObjectIDs: processIDs,
+            existingSampleRate: existing?.appliedSampleRate,
+            desiredSampleRate: desiredSampleRate
         )
 
         switch action {
@@ -78,16 +92,12 @@ extension AudioTapEngine {
 
         case .restart:
             stopTap(for: app.bundleID, refreshGlobalExclusions: false)
-            if let targetUID, !processIDs.isEmpty {
-                let target = outputDevices.first(where: { $0.uid == targetUID })
-                    ?? (defaultOutputDevice?.uid == targetUID ? defaultOutputDevice : nil)
-                if let target {
-                    do {
-                        try startTap(for: app, processObjectIDs: processIDs, targetDevice: target, settings: s)
-                    } catch {
-                        logger.error("Tap start failed for \(app.bundleID): \(error.localizedDescription)")
-                        lastError = error.localizedDescription
-                    }
+            if let targetDevice, !processIDs.isEmpty {
+                do {
+                    try startTap(for: app, processObjectIDs: processIDs, targetDevice: targetDevice, settings: s)
+                } catch {
+                    logger.error("Tap start failed for \(app.bundleID): \(error.localizedDescription)")
+                    lastError = error.localizedDescription
                 }
             }
         }
@@ -143,7 +153,8 @@ extension AudioTapEngine {
             throw AudioTapFailure(formatError)
         }
 
-        let processor = EQProcessor(sampleRate: targetDevice.sampleRate > 0 ? targetDevice.sampleRate : 48_000)
+        let sampleRate = TapTargetResolver.effectiveSampleRate(targetDevice.sampleRate)
+        let processor = EQProcessor(sampleRate: sampleRate)
         let initialConfiguration = processor.configure(
             bandsDB: settings.bandsDB,
             preampDB: settings.preampDB,
@@ -222,6 +233,7 @@ extension AudioTapEngine {
             processor: processor,
             targetDeviceUID: targetDevice.uid,
             targetProcessIDs: uniqueIDs,
+            appliedSampleRate: sampleRate,
             appliedDSP: TapDSPConfiguration(settings: settings),
             appliedGainBalance: tapProcessorGain(
                 targetDeviceUID: targetDevice.uid,
@@ -230,11 +242,13 @@ extension AudioTapEngine {
         )
         lastError = nil
         activeTapCount = activeTaps.count + (globalTapHandle != nil ? 1 : 0)
+        updateSampleRateObservers()
     }
 
     public func stopTap(for bundleID: String) {
         stopTap(for: bundleID, refreshGlobalExclusions: true)
         syncPollingState()
+        updateSampleRateObservers()
     }
 
     func stopTap(for bundleID: String, refreshGlobalExclusions: Bool) {

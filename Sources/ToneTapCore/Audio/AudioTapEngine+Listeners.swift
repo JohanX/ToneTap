@@ -187,6 +187,74 @@ extension AudioTapEngine {
         AudioObjectRemovePropertyListenerBlock(key.deviceObjectID, &address, DispatchQueue.main, block)
     }
 
+    // MARK: - Sample Rate Observation for Active Tap Targets
+
+    func desiredSampleRateTargets() -> Set<SampleRateObserverKey> {
+        var targetUIDs = Set(activeTaps.values.map(\.targetDeviceUID))
+        if let globalTapHandle {
+            targetUIDs.insert(globalTapHandle.targetDeviceUID)
+        }
+        var keys = Set<SampleRateObserverKey>()
+        for uid in targetUIDs {
+            if let device = outputDevice(for: uid) {
+                keys.insert(SampleRateObserverKey(deviceObjectID: device.objectID, deviceUID: device.uid))
+            }
+        }
+        return keys
+    }
+
+    func updateSampleRateObservers() {
+        let delta = sampleRateObservationPlanner.update(targets: desiredSampleRateTargets())
+        for key in delta.removed {
+            removeSampleRateListener(for: key)
+        }
+        for key in delta.added {
+            addSampleRateListener(for: key)
+        }
+    }
+
+    func addSampleRateListener(for key: SampleRateObserverKey) {
+        guard sampleRateListenerBlocks[key] == nil else { return }
+        let block: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
+            Task { @MainActor in
+                self?.handleSampleRateChanged(key)
+            }
+        }
+        var address = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyNominalSampleRate,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        let status = AudioObjectAddPropertyListenerBlock(
+            key.deviceObjectID,
+            &address,
+            DispatchQueue.main,
+            block
+        )
+        if status == noErr {
+            sampleRateListenerBlocks[key] = block
+        } else {
+            logger.error("Failed to install sample-rate listener (OSStatus \(status))")
+        }
+    }
+
+    func removeSampleRateListener(for key: SampleRateObserverKey) {
+        guard let block = sampleRateListenerBlocks.removeValue(forKey: key) else { return }
+        var address = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyNominalSampleRate,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        AudioObjectRemovePropertyListenerBlock(key.deviceObjectID, &address, DispatchQueue.main, block)
+    }
+
+    func handleSampleRateChanged(_ key: SampleRateObserverKey) {
+        guard sampleRateObservationPlanner.activeKeys.contains(key) else { return }
+        // Refreshing also re-verifies the object's device UID and re-plans the
+        // sample-rate listener if CoreAudio reused the object ID for another device.
+        handleDeviceListChanged()
+    }
+
     func handleHardwareOutputPropertyChanged(_ key: HardwareOutputListenerKey) {
         guard hardwareObservationPlanner.activeKeys.contains(key),
               let target = hardwareObservationPlanner.currentTarget,

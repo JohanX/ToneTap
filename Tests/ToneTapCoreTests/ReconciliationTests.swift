@@ -13,7 +13,9 @@ struct ReconciliationTests {
         isUnity: Bool = false,
         existingTarget: String?,
         existingProcesses: [AudioObjectID] = [1],
-        desiredProcesses: [AudioObjectID] = [1]
+        desiredProcesses: [AudioObjectID] = [1],
+        existingSampleRate: Double? = nil,
+        desiredSampleRate: Double? = nil
     ) -> TapReconciliationAction {
         let desiredTarget = TapTargetResolver.targetDeviceUID(
             preferredOutputUID: preferred,
@@ -26,7 +28,9 @@ struct ReconciliationTests {
             existingTargetUID: existingTarget,
             existingProcessObjectIDs: existingProcesses,
             desiredTargetUID: desiredTarget,
-            desiredProcessObjectIDs: desiredProcesses
+            desiredProcessObjectIDs: desiredProcesses,
+            existingSampleRate: existingSampleRate,
+            desiredSampleRate: desiredSampleRate
         )
     }
 
@@ -114,6 +118,78 @@ struct ReconciliationTests {
             existingProcesses: [1],
             desiredProcesses: [1, 2]
         ) == .restart)
+    }
+
+    @Test("Sample-rate change with unchanged UID and process set restarts the tap")
+    func sampleRateChangeRestartsTap() {
+        #expect(action(
+            preferred: "default",
+            available: ["A"],
+            defaultUID: "A",
+            existingTarget: "A",
+            existingSampleRate: 48_000,
+            desiredSampleRate: 44_100
+        ) == .restart)
+        #expect(action(
+            preferred: "default",
+            available: ["A"],
+            defaultUID: "A",
+            existingTarget: "A",
+            existingSampleRate: 48_000,
+            desiredSampleRate: 96_000
+        ) == .restart)
+        #expect(action(
+            preferred: "default",
+            available: ["A"],
+            defaultUID: "A",
+            existingTarget: "A",
+            existingSampleRate: 48_000,
+            desiredSampleRate: 48_000
+        ) == .keep)
+        // Sub-Hz measurement noise does not churn the tap.
+        #expect(action(
+            preferred: "default",
+            available: ["A"],
+            defaultUID: "A",
+            existingTarget: "A",
+            existingSampleRate: 48_000,
+            desiredSampleRate: 48_000.2
+        ) == .keep)
+        // Legacy handles without a stored rate keep their tap.
+        #expect(action(
+            preferred: "default",
+            available: ["A"],
+            defaultUID: "A",
+            existingTarget: "A",
+            desiredSampleRate: 48_000
+        ) == .keep)
+        #expect(TapTargetResolver.effectiveSampleRate(0) == 48_000)
+        #expect(TapTargetResolver.effectiveSampleRate(.nan) == 48_000)
+        #expect(TapTargetResolver.effectiveSampleRate(44_100) == 44_100)
+    }
+
+    @Test("Sample-rate observer planner tracks target identity across object-ID reuse")
+    func sampleRateObservationPlanner() {
+        var planner = SampleRateObservationPlanner()
+        let builtIn = SampleRateObserverKey(deviceObjectID: 10, deviceUID: "BuiltIn")
+        let first = planner.update(targets: [builtIn])
+        #expect(first.added == [builtIn])
+        #expect(first.removed.isEmpty)
+
+        let unchanged = planner.update(targets: [builtIn])
+        #expect(unchanged.added.isEmpty)
+        #expect(unchanged.removed.isEmpty)
+
+        // Same object ID reused for a different device UID requires replacing the
+        // listener so notifications apply to the correct target.
+        let reused = SampleRateObserverKey(deviceObjectID: 10, deviceUID: "USB")
+        let replaced = planner.update(targets: [reused])
+        #expect(replaced.added == [reused])
+        #expect(replaced.removed == [builtIn])
+
+        let emptied = planner.update(targets: [])
+        #expect(emptied.added.isEmpty)
+        #expect(emptied.removed == [reused])
     }
 
     @Test("Multiple helper processes aggregate under one app without duplicates")

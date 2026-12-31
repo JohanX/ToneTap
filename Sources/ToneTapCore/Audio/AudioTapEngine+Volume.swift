@@ -386,6 +386,15 @@ extension AudioTapEngine {
 
     func applyMasterOutputState() {
         let device = defaultOutputDevice
+        // The global tap's aggregate and EQ coefficients are tied to the device's
+        // nominal sample rate. If the rate changed while the tap was running,
+        // stop it first so the controller recreates it at the new rate.
+        if let device, let handle = globalTapHandle, handle.targetDeviceUID == device.uid {
+            let desiredRate = TapTargetResolver.effectiveSampleRate(device.sampleRate)
+            if abs(handle.appliedSampleRate - desiredRate) > TapTargetResolver.sampleRateTolerance {
+                stopGlobalSoftwareTap()
+            }
+        }
         masterOutputController.apply(
             device: device,
             masterVolume: masterVolume,
@@ -403,6 +412,7 @@ extension AudioTapEngine {
         }
         refreshAppTapMasterProcessing()
         updateHardwareOutputObservers()
+        updateSampleRateObservers()
         syncPollingState()
     }
 
@@ -579,7 +589,8 @@ extension AudioTapEngine {
             throw AudioTapFailure(formatError)
         }
 
-        let processor = EQProcessor(sampleRate: targetDevice.sampleRate > 0 ? targetDevice.sampleRate : 48_000)
+        let sampleRate = TapTargetResolver.effectiveSampleRate(targetDevice.sampleRate)
+        let processor = EQProcessor(sampleRate: sampleRate)
         processor.setGain(masterMuted ? 0.0 : masterVolume)
         processor.setBalance(masterBalance)
 
@@ -639,12 +650,14 @@ extension AudioTapEngine {
             ioProcID: validProcID,
             processor: processor,
             targetDeviceUID: targetDevice.uid,
-            targetProcessIDs: []
+            targetProcessIDs: [],
+            appliedSampleRate: sampleRate
         )
         globalTapExcludedProcessIDs = Set(excluded)
         softwareVolumeActive = true
         lastError = nil
         activeTapCount = activeTaps.count + 1
+        updateSampleRateObservers()
     }
 
     func stopGlobalSoftwareTap() {
@@ -657,6 +670,7 @@ extension AudioTapEngine {
             globalTapExcludedProcessIDs = []
             softwareVolumeActive = false
             activeTapCount = activeTaps.count
+            updateSampleRateObservers()
         }
     }
 

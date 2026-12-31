@@ -105,6 +105,7 @@ extension AudioTapEngine {
             defaultInputDevice = newDefaultInput
         }
         updateSoftwareVolumeMode()
+        updateSampleRateObservers()
     }
 
     public func refreshRunningApps() {
