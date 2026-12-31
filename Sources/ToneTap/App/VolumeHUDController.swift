@@ -1,8 +1,15 @@
 import AppKit
 import ApplicationServices
+import CoreGraphics
 import QuartzCore
 import SwiftUI
 import ToneTapCore
+
+private extension NSScreen {
+    var displayID: CGDirectDisplayID? {
+        (deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value
+    }
+}
 
 private final class VolumeHUDPanel: NSPanel {
     override var canBecomeKey: Bool { false }
@@ -25,6 +32,15 @@ final class VolumeHUDController {
     private var hideTask: Task<Void, Never>?
     private var isHiding = false
     private var transitionToken = 0
+
+    private struct AnchorCacheEntry {
+        let midX: CGFloat?
+        let resolvedAt: Date
+    }
+
+    private var anchorCache: [CGDirectDisplayID: AnchorCacheEntry] = [:]
+    private var positionedDisplayID: CGDirectDisplayID?
+    private var anchorsInvalidated = true
 
     init() {
         let appearance = VolumeHUDAppearance.current
@@ -82,6 +98,41 @@ final class VolumeHUDController {
 
         panel.contentView = root
         self.panel = panel
+
+        // Screen geometry/menu bar changes invalidate the cached AX anchor and
+        // panel placement. Becoming active invalidates the anchor because the
+        // user may have just granted Accessibility permission in System Settings.
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(handleScreenParametersChanged),
+            name: NSApplication.didChangeScreenParametersNotification,
+            object: nil
+        )
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(handleAppBecameActive),
+            name: NSApplication.didBecomeActiveNotification,
+            object: nil
+        )
+    }
+
+    @objc private func handleScreenParametersChanged() {
+        invalidateLayoutCache()
+        if panel.isVisible && !isHiding {
+            positionPanel(force: true)
+        }
+    }
+
+    @objc private func handleAppBecameActive() {
+        // Re-resolve the menu-bar anchor lazily on the next show, since the
+        // Control Center item may have moved or Accessibility may now be granted.
+        invalidateLayoutCache()
+    }
+
+    private func invalidateLayoutCache() {
+        anchorCache.removeAll(keepingCapacity: true)
+        positionedDisplayID = nil
+        anchorsInvalidated = true
     }
 
     /// Shows the HUD for the current software volume state.
@@ -135,7 +186,7 @@ final class VolumeHUDController {
         }
 
         if !wasVisible {
-            positionPanel()
+            positionPanel(force: true)
             panel.alphaValue = 0
             panel.orderFrontRegardless()
             NSAnimationContext.runAnimationGroup { context in
@@ -144,7 +195,12 @@ final class VolumeHUDController {
                 panel.animator().alphaValue = 1
             }
         } else {
-            positionPanel()
+            // Keep the panel where it is during a visible key-repeat sequence;
+            // only re-run layout when the display changed or the cache was reset.
+            let displayID = presentationScreen()?.displayID
+            if anchoredDisplayChanged(displayID) {
+                positionPanel(force: true)
+            }
             panel.alphaValue = 1
         }
 
@@ -215,8 +271,18 @@ final class VolumeHUDController {
         })
     }
 
-    private func positionPanel() {
+    private func anchoredDisplayChanged(_ displayID: CGDirectDisplayID?) -> Bool {
+        if anchorsInvalidated { return true }
+        if let displayID {
+            return positionedDisplayID != displayID
+        }
+        return positionedDisplayID != nil
+    }
+
+    private func positionPanel(force: Bool) {
         guard let screen = presentationScreen() else { return }
+        let displayID = screen.displayID
+        if !force, !anchorsInvalidated, positionedDisplayID == displayID { return }
         let capsuleSize = appearance.capsuleSize
         let padding = Self.panelPadding
         let screenFrame = screen.frame
@@ -246,6 +312,8 @@ final class VolumeHUDController {
             y: pillBottomY - padding
         )
         panel.setFrameOrigin(panelOrigin)
+        positionedDisplayID = displayID
+        anchorsInvalidated = false
     }
 
     private func presentationScreen() -> NSScreen? {
@@ -261,8 +329,34 @@ final class VolumeHUDController {
 
     // MARK: - Menu bar anchoring
 
+    private static let anchorCacheLifetime: TimeInterval = 60
+
     private func menuBarAnchorMidX(on screen: NSScreen) -> CGFloat? {
-        guard AXIsProcessTrusted() else { return nil }
+        guard AXIsProcessTrusted() else {
+            // Do not cache the untrusted state: permission may be granted while
+            // ToneTap keeps running.
+            if let displayID = screen.displayID {
+                anchorCache.removeValue(forKey: displayID)
+            } else {
+                anchorCache.removeAll(keepingCapacity: true)
+            }
+            return nil
+        }
+
+        guard let displayID = screen.displayID else {
+            return resolveMenuBarAnchorMidX(on: screen)
+        }
+        if let cached = anchorCache[displayID],
+           Date().timeIntervalSince(cached.resolvedAt) < Self.anchorCacheLifetime {
+            return cached.midX
+        }
+
+        let midX = resolveMenuBarAnchorMidX(on: screen)
+        anchorCache[displayID] = AnchorCacheEntry(midX: midX, resolvedAt: Date())
+        return midX
+    }
+
+    private func resolveMenuBarAnchorMidX(on screen: NSScreen) -> CGFloat? {
         // Only trust Apple's Control Center at its system path; another local
         // process can claim the bundle identifier but not the system location.
         let controlCenter = NSWorkspace.shared.runningApplications.first(where: {
@@ -279,7 +373,7 @@ final class VolumeHUDController {
               CFGetTypeID(extrasValue) == AXUIElementGetTypeID() else {
             return nil
         }
-        let extras = unsafeBitCast(extrasValue, to: AXUIElement.self)
+        let extras = unsafeDowncast(extrasValue, to: AXUIElement.self)
         guard let children = axValue(extras, kAXChildrenAttribute) as? [AXUIElement] else {
             return nil
         }
@@ -329,8 +423,8 @@ final class VolumeHUDController {
               CFGetTypeID(sizeValue) == AXValueGetTypeID() else {
             return nil
         }
-        let position = unsafeBitCast(positionValue, to: AXValue.self)
-        let size = unsafeBitCast(sizeValue, to: AXValue.self)
+        let position = unsafeDowncast(positionValue, to: AXValue.self)
+        let size = unsafeDowncast(sizeValue, to: AXValue.self)
         var origin = CGPoint.zero
         var sizeValueOut = CGSize.zero
         guard AXValueGetValue(position, .cgPoint, &origin),

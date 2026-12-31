@@ -109,7 +109,7 @@ Priority counts: **P0 = 2**, **P1 = 13**, **P2 = 13**, **P3 = 6**.
 - [x] **F1 — Hardware normalization in software-volume mode** (P0, M) — **DONE**
   - In `MasterOutputPolicy` / `AudioTapEngine+Volume`, when entering `.softwareVolume` (balance threshold, Force software, hardware-write fallback), normalize hardware volume to `1.0` and unmute via the device's mute mechanism; handle partial hardware-write failures the same way; optionally preserve/restore prior hardware state on return to `.hardwareVolume`.
   - Tests: controller transitions + partial-failure fallback; manual smoke on a hardware-volume device (hardware 50% → enable balance/force software → no double attenuation; hardware mute → software unmute audible).
-- [ ] **F2 — HUD anchor caching / key-repeat coalescing** (P0, M)
+- [x] **F2 — HUD anchor caching / key-repeat coalescing** (P0, M) — **DONE**
   - Cache sound/Control Center anchor X per screen, invalidate on screen parameter change; reposition only when hidden or anchor invalid; coalesce repeated key events before `show()`.
   - Tests/manual: hold volume key — HUD stays smooth; no AX IPC storm (profile in `U5`).
 - [x] **F14 — HUD hardening** (P1, S — same file as F2, do together) — **DONE**
@@ -348,4 +348,5 @@ Update this log after each committed fix so work can resume after an interruptio
 |---|---|---|---|
 | Phase 0 baseline | Done | — | 64 tests passing on `42861c1`; docs committed in `c50492e` |
 | F1 hardware normalization | Done | `85d1281` | Neutralize hardware once tap active; tests added; 66 tests pass |
-| F14 HUD hardening | Done | (this commit) | CF type-ID checks replace force-casts; safe screen fallback; Control Center path verification; 66 tests pass |
+| F14 HUD hardening | Done | `0a37644` | CF type-ID checks replace force-casts; safe screen fallback; Control Center path verification; 66 tests pass |
+| F2 HUD anchor caching/coalescing | Done | (this commit) | Per-display AX anchor cache + visible-HUD reposition skip + notification invalidation; media-key actions batched per drain; 66 tests pass |

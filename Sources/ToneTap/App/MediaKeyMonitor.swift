@@ -13,7 +13,7 @@ final class MediaKeyMonitor: @unchecked Sendable {
     // not expose the enum case in Swift, so use the documented raw value.
     private static let systemDefinedEventType = CGEventType(rawValue: 14)!
 
-    private let onAction: @MainActor @Sendable (VolumeKeyAction) -> Void
+    private let onActions: @MainActor @Sendable ([VolumeKeyAction]) -> Void
     private let onStatusChange: @MainActor @Sendable (_ active: Bool, _ permissionRequired: Bool) -> Void
 
     private let lock = NSLock()
@@ -22,12 +22,14 @@ final class MediaKeyMonitor: @unchecked Sendable {
     private var runLoopSource: CFRunLoopSource?
     private var promptedForAccessibility = false
     private var retryTask: Task<Void, Never>?
+    private var pendingActions: [VolumeKeyAction] = []
+    private var drainScheduled = false
 
     init(
-        onAction: @escaping @MainActor @Sendable (VolumeKeyAction) -> Void,
+        onActions: @escaping @MainActor @Sendable ([VolumeKeyAction]) -> Void,
         onStatusChange: @escaping @MainActor @Sendable (_ active: Bool, _ permissionRequired: Bool) -> Void
     ) {
-        self.onAction = onAction
+        self.onActions = onActions
         self.onStatusChange = onStatusChange
     }
 
@@ -172,6 +174,21 @@ final class MediaKeyMonitor: @unchecked Sendable {
         onStatusChange(active, permissionRequired)
     }
 
+    /// Key-repeat events can arrive before the main actor drains the previous
+    /// batch. Apply them in order as one batch so the HUD is shown once per
+    /// batch rather than once per physical key event.
+    @MainActor
+    private func drainPendingActions() {
+        let actions = lock.withLock { () -> [VolumeKeyAction] in
+            let batch = pendingActions
+            pendingActions.removeAll(keepingCapacity: true)
+            drainScheduled = false
+            return batch
+        }
+        guard !actions.isEmpty else { return }
+        onActions(actions)
+    }
+
     private func reenableIfIntercepting() {
         let shouldIntercept = lock.withLock { intercepting }
         guard shouldIntercept, let tap = lock.withLock({ tap }) else { return }
@@ -197,9 +214,16 @@ final class MediaKeyMonitor: @unchecked Sendable {
 
         if parsed.phase != .up {
             let action = parsed.action
-            let callback = onAction
-            Task { @MainActor in
-                callback(action)
+            let shouldSchedule = lock.withLock { () -> Bool in
+                pendingActions.append(action)
+                guard !drainScheduled else { return false }
+                drainScheduled = true
+                return true
+            }
+            if shouldSchedule {
+                Task { @MainActor [weak self] in
+                    self?.drainPendingActions()
+                }
             }
         }
         // Consume both key-down and key-up so macOS does not also show its own

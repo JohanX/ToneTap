@@ -202,9 +202,11 @@ final class ToneTapAppDelegate: NSObject, NSApplicationDelegate {
         volumeHUDController = hud
 
         let monitor = MediaKeyMonitor(
-            onAction: { [weak self] action in
+            onActions: { [weak self] actions in
                 guard let self else { return }
-                self.engine.handleVolumeKey(action)
+                for action in actions {
+                    self.engine.handleVolumeKey(action)
+                }
                 self.volumeHUDController?.show(
                     volume: self.engine.masterVolume,
                     muted: self.engine.masterMuted,
