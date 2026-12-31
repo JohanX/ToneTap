@@ -141,8 +141,8 @@ Priority counts: **P0 = 2**, **P1 = 13**, **P2 = 13**, **P3 = 6**.
   - `EnginePersistenceStore`: v2 versioned envelopes + legacy v1 migration (v1 retained), per-entry lossy decoding, validation/clamping/non-finite drops, custom `Decodable` defaults, corrupt/future payload backup + diagnostics without payload contents, atomic per-key writes; `docs/PERSISTENCE_SCHEMA.md`; full migration/corruption/round-trip test suite.
 - [x] **F8 — Input volume/mute sync unification** (P1, M) — **DONE**
   - Shared main→element-1 read/write helpers and pure reconcile/write policy; probes cache input volume elements + hardware mute element; hardware mute used when available with volume-zero fallback; stored volume preserved across muted reads; `setDefaultInputDevice` surfaces failure; input volume/mute persisted in master state with schema-compatible defaults; tests added.
-- [ ] **F9 — Ephemeral `pid.*` settings cleanup** (P1, S/M)
-  - Stop persisting or prune `pid.*` fallback keys when process disappears; keep dictionary bounded; test exit + PID reuse.
+- [x] **F9 — Ephemeral `pid.*` settings cleanup** (P1, S/M) — **DONE**
+  - `EphemeralSettingsPolicy` excludes `pid.*` keys from persistence and from loaded payloads; runtime refresh prunes entries whose process is no longer live (and clears meter state); test covers exit, PID reuse, save/load filtering.
 - [ ] **F10 — Live process map for liveness + poll query removal** (P1, M)
   - Reuse `queryAudioProcessObjects()` map (`objectID → pid`) for resolution; validate expected app PID(s), fixing PID-reuse acceptance; eliminate per-candidate HAL liveness queries in 2 s poll.
 - [ ] **F12 + F19 — Hardware listener planner identity + install retry** (P1/P2, S — one pass)
@@ -359,4 +359,5 @@ Update this log after each committed fix so work can resume after an interruptio
 | U2 filter setup failure | Done | `617359a` | Atomic `configure()` with `ConfigurationResult`; failed allocations leave prior DSP state untouched, partial setups destroyed once, failure logged/returned; engine does not mark `appliedDSP` on failure; factory seam + recovery test; 75 tests pass |
 | F5 sample-rate reconciliation | Done | `d92ea11` | Store applied sample rate on tap handles; restart taps when rate changes with unchanged UID/processes; observe nominal sample rate on active app/global tap targets with UID-aware planner; global tap restarts at new rate; tests added; 77 tests pass |
 | F3 persistence hardening | Done | `cf5e39e` | Versioned v2 envelopes + v1 migration preserved alongside originals; entry-by-entry decoding, validation/clamps/non-finite drops, custom Decodable defaults; corrupt/unsupported payload backup + diagnostics without payload; schema docs; 7 new persistence tests; 84 tests pass |
-| F8 input volume/mute sync | Done | (this commit) | Shared main→element-1 helpers, hardware input mute support with zero-volume fallback, muted-read volume preservation, input switch failure surfaced, input state persisted with legacy defaults; 4 new tests; 88 tests pass |
+| F8 input volume/mute sync | Done | `487374c` | Shared main→element-1 helpers, hardware input mute support with zero-volume fallback, muted-read volume preservation, input switch failure surfaced, input state persisted with legacy defaults; 4 new tests; 88 tests pass |
+| F9 ephemeral pid settings | Done | (this commit) | `pid.*` fallback keys excluded from persistence/load and pruned on process exit with meter cleanup; test covers save/load filtering and PID reuse; 89 tests pass |

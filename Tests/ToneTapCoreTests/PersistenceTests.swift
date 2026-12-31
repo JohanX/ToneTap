@@ -302,6 +302,59 @@ struct PersistenceTests {
         ))
     }
 
+    @Test("Ephemeral pid fallback settings are never persisted and are pruned on exit")
+    func ephemeralPIDSettings() {
+        var settings: [String: AppAudioSettings] = [
+            "com.example.stable": .standard,
+            "pid.100": .standard,
+            "pid.200": .standard
+        ]
+        #expect(EphemeralSettingsPolicy.isEphemeral("pid.100"))
+        #expect(EphemeralSettingsPolicy.isEphemeral("pid.42.helper"))
+        #expect(!EphemeralSettingsPolicy.isEphemeral("com.example.stable"))
+        #expect(EphemeralSettingsPolicy.persistentSubset(settings).keys.sorted() == ["com.example.stable"])
+
+        // Process 200 exits; its fallback settings disappear immediately.
+        let removed = EphemeralSettingsPolicy.pruneStaleEphemeral(
+            &settings,
+            liveBundleIDs: ["com.example.stable", "pid.100"]
+        )
+        #expect(removed == ["pid.200"])
+        #expect(settings.keys.sorted() == ["com.example.stable", "pid.100"])
+
+        // Both live fallback and an exited fallback are pruned on the next pass;
+        // a new process reusing PID 100 starts from standard defaults.
+        #expect(EphemeralSettingsPolicy.pruneStaleEphemeral(
+            &settings,
+            liveBundleIDs: ["com.example.stable"]
+        ) == ["pid.100"])
+        #expect(settings["pid.100"] == nil)
+        #expect(settings.keys.sorted() == ["com.example.stable"])
+
+        // Persistence round-trip filters runtime pid.* keys even if present in
+        // engine state or in older stored payloads.
+        let storage = MemoryPersistenceStorage()
+        let store = storage.makeStore()
+        var loudPID = AppAudioSettings.standard
+        loudPID.volume = 2
+        store.saveAppSettings(["com.example.stable": .standard, "pid.100": loudPID])
+        let saved = storage.makeStore().load()
+        #expect(saved.appSettings?.keys.sorted() == ["com.example.stable"])
+
+        let keys = EnginePersistenceStore.Keys.self
+        storage.values[keys.appSettings] = Data("""
+        {
+          "schemaVersion": 2,
+          "entries": {
+            "com.example.stable": {"volume": 1.0},
+            "pid.300": {"volume": 2.0}
+          }
+        }
+        """.utf8)
+        let loaded = storage.makeStore().load()
+        #expect(loaded.appSettings?.keys.sorted() == ["com.example.stable"])
+    }
+
     @Test("Validation rejects non-finite records and clamps finite ranges")
     func validationClampsAndRejectsInvalidRecords() {
         var settings = AppAudioSettings.standard

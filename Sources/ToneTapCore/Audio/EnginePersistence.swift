@@ -341,7 +341,10 @@ public final class EnginePersistenceStore {
         var result: [String: AppAudioSettings] = [:]
         var dropped = 0
         for (bundleID, value) in raw {
+            // Fallback process settings are runtime-only; legacy payloads that
+            // still contain pid.* keys are cleaned up during decode.
             guard !bundleID.isEmpty,
+                  !EphemeralSettingsPolicy.isEphemeral(bundleID),
                   let decoded = decodeJSONValue(AppAudioSettings.self, from: value),
                   let validated = decoded.validatedForPersistence() else {
                 dropped += 1
@@ -412,7 +415,11 @@ public final class EnginePersistenceStore {
     // MARK: - Save
 
     public func saveAppSettings(_ settings: [String: AppAudioSettings]) {
-        saveEnvelope(settings, domain: .appSettings, key: Keys.appSettings)
+        saveEnvelope(
+            EphemeralSettingsPolicy.persistentSubset(settings),
+            domain: .appSettings,
+            key: Keys.appSettings
+        )
     }
 
     public func saveCustomPresets(_ presets: [EQPreset]) {

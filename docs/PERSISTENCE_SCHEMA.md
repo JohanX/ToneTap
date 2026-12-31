@@ -45,6 +45,9 @@ diagnostics.
   optional for older payloads (defaults `0.8`/`false`).
 - `[String: Bool]` force-software overrides: non-empty device UID keys with a
   JSON boolean value; malformed entries are dropped.
+- Ephemeral `pid.<pid>` fallback app settings are never saved and are filtered
+  from loaded payloads; runtime entries are pruned when their process leaves
+  the live app list (`EphemeralSettingsPolicy`).
 - Missing optional fields in `AppAudioSettings` and `PersistedMasterState`
   decode to standard defaults for backward compatibility.
 

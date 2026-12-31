@@ -310,6 +310,18 @@ extension AudioTapEngine {
         for bundleID in Array(activeTaps.keys) where !liveBundleIDs.contains(bundleID) {
             stopTap(for: bundleID, refreshGlobalExclusions: false)
         }
+        var updatedSettings = appSettings
+        let prunedEphemeral = EphemeralSettingsPolicy.pruneStaleEphemeral(
+            &updatedSettings,
+            liveBundleIDs: liveBundleIDs
+        )
+        if !prunedEphemeral.isEmpty {
+            appSettings = updatedSettings
+            for bundleID in prunedEphemeral {
+                meterLevels.setLevel(0, for: bundleID)
+            }
+            schedulePersistState()
+        }
         refreshGlobalTapExclusionsIfNeeded()
         syncPollingState()
     }
