@@ -192,8 +192,8 @@ Priority counts: **P0 = 2**, **P1 = 13**, **P2 = 13**, **P3 = 6**.
   - `VolumeKeyPolicy.shouldApply` ignores `.toggleMute` `.repeatKey` while keeping volume repeats; `MediaKeyMonitor` queues only applicable events but still consumes ignored repeats/key-ups; test added.
 - [x] **F27 — Custom preset IDs** (P3, S — duplicate of ext §4) — **DONE**
   - `CustomPresetID.make` generates `custom-<uuid>` with collision suffix check independent of slug/time; `saveCustomPreset` uses it; legacy `custom-slug-timestamp` IDs load/select/delete unchanged by exact ID; tests cover UUID collision, distinct random IDs, legacy decode.
-- [ ] **F28 — Toolchain-aware test script** (P3, S)
-  - Only add CLT `Testing.framework` flags when `xcode-select -p` points at Command Line Tools; otherwise use active toolchain framework.
+- [x] **F28 — Toolchain-aware test script** (P3, S) — **DONE**
+  - `Scripts/test.sh` adds CLT `Testing.framework` search paths only when `xcode-select -p` points at `/Library/Developer/CommandLineTools`; Xcode/custom toolchain uses plain `swift test` (verified with stub `xcode-select`/`swift` and real CLT run).
 - [ ] **F29 — Test coverage & README** (P3, M/L — expanded per ext §3)
   - See §5.6 for DSP/HPF test matrix plus remaining engine/persistence/UI gaps; update README coverage claim.
 - [ ] **F4 release hardening follow-through** (P3, docs)
@@ -377,4 +377,5 @@ Update this log after each committed fix so work can resume after an interruptio
 | U4 media-key lifetime | Code/doc done; manual pending | `9192b2b` | Defensive idempotent teardown in invalidate + deinit, ownership/lifetime doc with manual media-key checklist; build + 103 tests pass |
 | F25 error source isolation | Done | `5943c7a` | `EngineErrorStore` per-source errors, master controller nil clearing mirrored, app tap errors cleared on start/stop; isolation test; 104 tests pass |
 | F26 mute-key repeats | Done | `4d567e7` | `VolumeKeyPolicy.shouldApply` ignores toggleMute repeat; monitor still consumes consumed repeats; test; 105 tests pass |
-| F27 custom preset IDs | Done | (this commit) | UUID-based `CustomPresetID` with collision suffix, engine save uses it, legacy IDs preserved; tests; 106 tests pass |
+| F27 custom preset IDs | Done | `930e2a8` | UUID-based `CustomPresetID` with collision suffix, engine save uses it, legacy IDs preserved; tests; 106 tests pass |
+| F28 toolchain-aware test script | Done | (this commit) | CLT flags only when xcode-select is CLT; verified Xcode-stub path emits plain `test`; real CLT suite 106 tests pass |
