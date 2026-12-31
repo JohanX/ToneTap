@@ -148,8 +148,11 @@ extension AudioTapEngine {
             lastError = message
             throw AudioTapFailure(message)
         }
+        var staged = StagedTeardown()
+        staged.add { AudioHardwareDestroyProcessTap(tapID) }
+
         if let formatError = EQProcessor.tapFormatValidationError(for: tapID) {
-            AudioHardwareDestroyProcessTap(tapID)
+            staged.rollback()
             lastError = formatError
             throw AudioTapFailure(formatError)
         }
@@ -164,7 +167,7 @@ extension AudioTapEngine {
             magicBoost: settings.magicBoost
         )
         guard initialConfiguration == .applied else {
-            AudioHardwareDestroyProcessTap(tapID)
+            staged.rollback()
             let message = "EQ setup failed for \(app.displayName); tap was not started."
             lastError = message
             throw AudioTapFailure(message)
@@ -196,11 +199,12 @@ extension AudioTapEngine {
         var aggregateID = AudioObjectID(kAudioObjectUnknown)
         let aggStatus = AudioHardwareCreateAggregateDevice(aggDescription as CFDictionary, &aggregateID)
         guard aggStatus == noErr else {
-            AudioHardwareDestroyProcessTap(tapID)
+            staged.rollback()
             let message = "Aggregate device failed for \(app.displayName) (OSStatus \(aggStatus))."
             lastError = message
             throw AudioTapFailure(message)
         }
+        staged.add { AudioHardwareDestroyAggregateDevice(aggregateID) }
 
         var ioProcID: AudioDeviceIOProcID?
         let inputOffset = tapInputBufferOffset(for: aggregateID)
@@ -210,22 +214,21 @@ extension AudioTapEngine {
         )
         let procStatus = AudioDeviceCreateIOProcIDWithBlock(&ioProcID, aggregateID, nil, appIOBlock)
         guard procStatus == noErr, let validProcID = ioProcID else {
-            AudioHardwareDestroyAggregateDevice(aggregateID)
-            AudioHardwareDestroyProcessTap(tapID)
+            staged.rollback()
             let message = "IOProc setup failed for \(app.displayName) (OSStatus \(procStatus))."
             lastError = message
             throw AudioTapFailure(message)
         }
+        staged.add { AudioDeviceDestroyIOProcID(aggregateID, validProcID) }
 
         let startStatus = AudioDeviceStart(aggregateID, validProcID)
         guard startStatus == noErr else {
-            AudioDeviceDestroyIOProcID(aggregateID, validProcID)
-            AudioHardwareDestroyAggregateDevice(aggregateID)
-            AudioHardwareDestroyProcessTap(tapID)
+            staged.rollback()
             let message = "Audio start failed for \(app.displayName) (OSStatus \(startStatus))."
             lastError = message
             throw AudioTapFailure(message)
         }
+        staged.commit()
 
         activeTaps[app.bundleID] = ActiveTapHandle(
             tapID: tapID,

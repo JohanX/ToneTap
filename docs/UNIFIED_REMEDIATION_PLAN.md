@@ -182,8 +182,8 @@ Priority counts: **P0 = 2**, **P1 = 13**, **P2 = 13**, **P3 = 6**.
 
 ### Phase 4 — Lifecycle validation, cleanup, tooling & tests (target 3–5 days)
 
-- [ ] **U3 — CoreAudio lifecycle audit + manual device-transition matrix** (P2, M — new, external §7)
-  - See §5.4. Trace ownership/exactly-once teardown and races across device removal/re-add, default changes, app exit/restart, sample-rate change, sleep/wake, rapid toggle, exit-during-start, app termination. Add test seams where practical; run the real-macOS matrix and mark hardware-dependent items separately.
+- [x] **U3 — CoreAudio lifecycle audit + manual device-transition matrix** (P2, M — new, external §7) — **AUTOMATED/AUDIT DONE; MANUAL MATRIX PENDING**
+  - `StagedTeardown` reverse-order/idempotent rollback seam used by both per-app and global tap creation; wake refresh trigger added; `docs/LIFECYCLE_VALIDATION.md` records ownership/transition audit, automated coverage, and 12-scenario manual matrix (Pending manual due headless environment). 3 lifecycle tests added.
 - [ ] **U4 — Media-key event-tap lifetime verification/hardening** (P3, S — new, external §8)
   - See §5.5. Verify/guarantee no callback after teardown/dealloc; add defensive deinit/idempotent invalidation if needed; confirm unrelated events pass through; exercise start/stop cycles and mode switches.
 - [ ] **F25 — Stale/cross-cleared `lastError`** (P3, S)
@@ -372,4 +372,5 @@ Update this log after each committed fix so work can resume after an interruptio
 | F21 lazy HUD | Done | `0ab5742` | HUD created only on first media-key show or software-volume activation; launch-time creation removed; build verified; manual idle-memory capture pending; 96 tests pass |
 | F22 persistence efficiency | Done | `1dc450c` | Dirty-domain snapshot tracker; only changed payloads encoded/written; immediate saves cancel debounce (no double write); flush only pending; tests added; 98 tests pass |
 | F23 poll allocations/lookups | Done | `9c5ec61` | Structured owner-cache signature, bundle ID fast path before AppKit lookup, precomputed sort flags; tests added; 99 tests pass |
-| F24 default-change probing | Done | (this commit) | Cached default-flag update without capability re-probe, full-refresh fallback if missing; output/input paths updated; tests added; 100 tests pass |
+| F24 default-change probing | Done | `54abc2a` | Cached default-flag update without capability re-probe, full-refresh fallback if missing; output/input paths updated; tests added; 100 tests pass |
+| U3 lifecycle audit | Automated done; manual pending | (this commit) | StagedTeardown seam for per-app/global creation cleanup, wake refresh, lifecycle audit doc + manual matrix, 3 lifecycle tests; 103 tests pass; manual matrix marked pending |

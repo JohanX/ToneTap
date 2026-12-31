@@ -76,7 +76,15 @@ extension AudioTapEngine {
                 self?.scheduleRefresh(.runningApps)
             }
         }
-        workspaceObservers = [launchObs, termObs]
+        // After sleep/wake, devices and processes may have changed while
+        // listeners were suspended; schedule a coalesced full reconciliation.
+        let wakeObs = nc.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
+            Task { @MainActor in
+                self?.scheduleRefresh(.deviceList)
+                self?.scheduleRefresh(.runningApps)
+            }
+        }
+        workspaceObservers = [launchObs, termObs, wakeObs]
     }
 
     /// Coalesces the burst of CoreAudio/NSWorkspace notifications that commonly
